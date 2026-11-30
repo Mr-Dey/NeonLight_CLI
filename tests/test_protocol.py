@@ -292,18 +292,26 @@ class Feed(unittest.TestCase):
 
 
 class FakeScanner:
-    """A Bluetooth scan that hears the given (address, name) pairs as soon as it starts."""
+    """A Bluetooth scan that hears the given (address, name) pairs as soon as it starts, and
+    (address, name, seconds) entries that long after it starts."""
     heard: list = []
 
     def __init__(self, detection_callback):
-        self.callback = detection_callback
+        self.callback, self.timers = detection_callback, []
 
     async def __aenter__(self):
-        for addr, name in self.heard:
-            self.callback(types.SimpleNamespace(address=addr, name=name), None)
+        loop = asyncio.get_running_loop()
+        for addr, name, *later in self.heard:
+            hear = lambda a=addr, n=name: self.callback(types.SimpleNamespace(address=a, name=n), None)  # noqa: E731
+            if later:
+                self.timers.append(loop.call_later(later[0], hear))
+            else:
+                hear()
         return self
 
     async def __aexit__(self, *exc):
+        for t in self.timers:
+            t.cancel()
         return False
 
 
@@ -340,9 +348,9 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         G = L.Group
         self.saved = (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS,
-                      G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE)
+                      G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE, G.FIND_GRACE)
         L.BleakScanner, L.BleakClient, L.IS_WINDOWS = FakeScanner, FakeBleakClient, False
-        G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE = 0.2, 0.1, (0.05,), 0.05
+        G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE, G.FIND_GRACE = 0.2, 0.1, (0.05,), 0.05, 0.05
         FakeBleakClient.known, FakeBleakClient.made = set(), []
         self.warnings: list[str] = []
         L.log = lambda msg, err=True: self.warnings.append(msg)
@@ -350,7 +358,7 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         G = L.Group
         (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS,
-         G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE) = self.saved
+         G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE, G.FIND_GRACE) = self.saved
 
     async def connect(self, heard: list) -> L.Group:
         FakeScanner.heard = heard
@@ -388,7 +396,8 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(g.live, [self.ROOM])
         self.assertIsNone(g.clients[self.ROOM].device.details)  # straight from the address
         self.assertEqual(len(self.warnings), 1)
-        self.assertIn("monitor: not found (no Bluetooth LE device was heard at all", self.warnings[0])
+        # the room strip got through, so the adapter does hear Bluetooth LE: don't blame it
+        self.assertIn("monitor: not found (switched off, out of range", self.warnings[0])
 
     async def test_windows_strip_joins_before_the_scan_for_another_ends(self):
         L.IS_WINDOWS = True
@@ -436,6 +445,59 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.ROOM in g.clients)
         self.assertEqual([w for w, _ in g.clients[self.ROOM].writes], [L.cmd_mode(0xC1)])
         self.assertEqual(sum("room: not reachable yet" in w for w in self.warnings), 1)  # said once, not per try
+        await g.stop_keeping()
+
+    async def test_nothing_heard_with_a_strip_connected_is_not_blamed_on_the_adapter(self):
+        # 'r' in the UI: the monitor strip is connected (so it doesn't broadcast), the room strip is off
+        g = await self.connect([self.BOTH[0]])
+        self.warnings.clear()
+        FakeScanner.heard = []
+        self.assertEqual(await g.connect_missing(), [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("room: not found (switched off, out of range", self.warnings[0])
+        self.assertNotIn("adapter", self.warnings[0])
+
+    async def test_the_search_does_not_wait_for_a_strip_that_is_off(self):
+        FakeScanner.heard = [self.BOTH[0]]  # the room strip is switched off
+        g = L.Group([self.MON, self.ROOM])
+        t0 = asyncio.get_running_loop().time()
+        self.assertEqual(await g.connect_missing(scan_timeout=5.0), [self.MON])
+        self.assertLess(asyncio.get_running_loop().time() - t0, 1.0)  # not the whole 5 s scan
+
+    async def test_a_strip_heard_a_moment_later_joins_the_same_search(self):
+        L.Group.FIND_GRACE = 0.5
+        FakeScanner.heard = [self.BOTH[0], (self.ROOM.addr, "MELK-OA10 75", 0.2)]
+        g = L.Group([self.MON, self.ROOM])
+        self.assertEqual(set(await g.connect_missing(scan_timeout=5.0)), {self.MON, self.ROOM})
+
+    async def test_a_one_off_command_waits_for_every_strip(self):
+        g = await self.connect([self.BOTH[0], (self.ROOM.addr, "MELK-OA10 75", 0.15)])  # after FIND_GRACE
+        self.assertEqual(g.live, [self.MON, self.ROOM])
+
+    async def test_a_drop_is_retried_at_once_while_another_strip_stays_away(self):
+        # the room strip is off, so the keeper is backing off from it when the monitor strip drops
+        L.Group.RETRY_DELAYS = (5.0,)
+        g = await self.connect([self.BOTH[0]])
+        g.keep_connected()
+        await self.until(lambda: any("room: not reachable yet" in w for w in self.warnings))
+        t0 = asyncio.get_running_loop().time()
+        g.clients[self.MON].drop()
+        await self.until(lambda: self.MON in g.clients, seconds=2.0)
+        self.assertLess(asyncio.get_running_loop().time() - t0, 1.0)  # not after the 5 s back-off
+        self.assertFalse(any("monitor: not reachable yet" in w for w in self.warnings))
+        await g.stop_keeping()
+
+    async def test_a_drop_during_a_scan_for_another_strip_cuts_the_scan_short(self):
+        L.Group.RECONNECT_SCAN = 5.0
+        g = await self.connect([self.BOTH[0]])  # the room strip is off
+        g.keep_connected()
+        await asyncio.sleep(0.3)
+        self.assertTrue(g.searching)  # in the middle of a 5 s scan for the room strip
+        t0 = asyncio.get_running_loop().time()
+        g.clients[self.MON].drop()
+        await self.until(lambda: self.MON in g.clients, seconds=2.0)
+        self.assertLess(asyncio.get_running_loop().time() - t0, 1.0)  # not after that scan
+        self.assertFalse(any("monitor: not reachable yet" in w for w in self.warnings))
         await g.stop_keeping()
 
     async def test_losing_every_strip_is_not_fatal_while_reconnecting(self):

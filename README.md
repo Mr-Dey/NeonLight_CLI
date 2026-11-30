@@ -115,6 +115,10 @@ devices at all. One such dongle uses an **Actions ATS2851** chip (USB ID `10D7:B
 "Generic Bluetooth Adapter"). Windows won't connect to an LE device it has never heard, so the
 strips can't be reached through such a dongle.
 
+Hearing nothing at all doesn't always mean a bad adapter. A strip that is connected, to anything,
+doesn't broadcast, and a quiet room may have no other LE devices nearby. So lightctl suggests
+the adapter only while no strip is connected through it.
+
 To see which adapter you have:
 
 ```powershell
@@ -175,7 +179,10 @@ The mouse works too.
 Strips reconnect by themselves: one that drops out (switched off, out of range) or wasn't
 found at the start is searched for in the background, and when it's back it gets the last
 power, brightness, colour or effect, and speed, and joins whatever mode is running. The
-long-running CLI modes (`--screen`, `--music`, `--animate`, `--tour`) do the same.
+long-running CLI modes (`--screen`, `--music`, `--animate`, `--tour`) do the same. A strip that
+stays switched off doesn't hold up the others. A strip can only be found while nothing else is
+connected to it: a connected strip stops broadcasting. That includes the phone app, another
+computer and a second lightctl.
 
 Only one mode (music, screen sync, animation or effect tour) runs at a time; turning one on
 switches the others off. The UI keeps one Bluetooth connection to every strip, so a colour change

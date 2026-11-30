@@ -35,6 +35,22 @@ protocol). This file is for the next Claude session.
     - Windows connects straight from the address first.
 
     The user confirmed it works. Merged to main.
+  - **"Not able to find the device" on Linux (2026-12-01).** The room strip was off. Its scan
+    heard nothing else either: the monitor strip was connected, so it wasn't broadcasting, and the
+    room was quiet. So the UI said the *adapter* may be unable to scan, which was wrong: the
+    laptop heard the freed monitor strip 0.3 s after its link dropped, at -62 dBm. A second bug
+    showed up too: while one strip stayed missing, a strip that dropped waited out the keeper's
+    back-off (up to 20 s) plus a full scan, about 26 s in all. Fixes, on branch
+    `fix-linux-search`:
+    - the adapter hint shows only when no strip is connected through the adapter;
+    - a drop cuts the keeper's back-off short, or its scan for another strip;
+    - the UI and keeper stop scanning `FIND_GRACE` after the first strip is heard. One-off
+      commands still wait for every strip.
+
+    Measured on the laptop with the room strip off:
+    - start-up search: 2.9 s instead of a 10 s scan;
+    - a drop during the back-off: back in 3.7 s;
+    - a drop during a scan: back in 6.5 s, where it used to take up to about 26 s.
   - **Don't change the connection parameters.** The ThroughputOptimized preset (15 ms, peripheral
     latency 0) cut the acked round trip from ~200 ms to 25-60 ms. But the strip then only *acted*
     on commands when the connection ended: the user saw the light stand still until they
@@ -177,8 +193,12 @@ Console and launcher:
     - `write` remembers the newest frame of each replayable command (power, brightness, effect,
       speed, colour), so it can be replayed later.
     - `keep_connected()` (UI and long-running modes) starts a keeper. The keeper hears drops
-      through bleak's disconnected callback and reconnects with backoff. A strip that comes back
-      gets the replayed settings before it rejoins the live list.
+      through bleak's disconnected callback and reconnects with backoff. A new drop (`_lost`) cuts
+      short both the backoff and a scan for another strip that is still missing. A strip that
+      comes back gets the replayed settings before it rejoins the live list.
+    - With `ready` (UI and keeper), `_find_and_connect` stops scanning `FIND_GRACE` after the
+      first strip is heard. A strip that stays off is tried again later. Without `ready`
+      (one-off commands), it waits for every strip.
     - `_fast_link` logs each strip's interval and latency (`-v`) on Windows. It asks for a preset
       only if `LIGHTCTL_LINK` is set.
     - `delivered` counts stream frames per strip, and the UI shows that rate.

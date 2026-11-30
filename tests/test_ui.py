@@ -26,7 +26,7 @@ class FakeClient:
 
 
 class FakeGroup(L.Group):
-    async def connect_missing(self, scan_timeout=None, quiet=False):
+    async def connect_missing(self, scan_timeout=None, quiet=False, interrupt=None):
         new = [d for d in self.devices if d not in self.clients]
         for d in new:
             self.clients[d] = FakeClient()

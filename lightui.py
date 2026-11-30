@@ -462,9 +462,10 @@ class LightUI(App):
 
     @work(exclusive=True, group="connect")
     async def connect(self) -> None:
+        wanted = [d.name for d in self.devices if d not in self.group.clients]
         self.connecting = True
         self.refresh_status()
-        self.log_line(f"connecting to {', '.join(d.name for d in self.devices)}…")
+        self.log_line(f"searching for {', '.join(wanted)}…" if wanted else "every strip is connected")
         try:
             new = await self.group.connect_missing()
         except Exception as e:  # noqa: BLE001

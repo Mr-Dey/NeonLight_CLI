@@ -46,8 +46,12 @@ from bleak.backends.device import BLEDevice
 
 
 IS_WINDOWS = sys.platform == "win32"
-NO_LE_DEVICES = ("no Bluetooth LE device was heard at all - this computer's Bluetooth adapter may be unable to "
-                 "scan for Bluetooth LE devices; see README, 'Bluetooth adapters'")
+# A strip that is connected - to anything - stops broadcasting, so no scan can find it.
+NOT_FOUND = "switched off, out of range, or connected to the phone app, another computer or a running lightctl?"
+ADAPTER_HINT = ("this computer's Bluetooth adapter may be unable to scan for Bluetooth LE devices; "
+                "see README, 'Bluetooth adapters'")
+NO_LE_DEVICES = ("no Bluetooth LE device was heard at all - if the strip is on and not connected to anything, "
+                 + ADAPTER_HINT)
 
 
 def log(msg: str, err: bool = True) -> None:
@@ -700,6 +704,9 @@ class Group:
     DIRECT_TIMEOUT = 8.0  # Windows: connecting straight to a known strip
     RETRY_DELAYS = (2.0, 4.0, 8.0, 15.0, 20.0)  # after 1, 2, 3... failed reconnect rounds
     SETTLE = 1.0  # before the first reconnect try
+    # UI and keeper: once a strip is heard, listen this much longer for the others, then connect
+    # (a strip that stays switched off is tried again later; it mustn't hold up the rest)
+    FIND_GRACE = 3.0 if IS_WINDOWS else 1.5
 
     def __init__(self, devices: list[Device], verbose: bool = False) -> None:
         self.devices, self.verbose = devices, verbose
@@ -745,7 +752,8 @@ class Group:
 
     # ---------- staying connected ----------
 
-    async def connect_missing(self, scan_timeout: float | None = None, quiet: bool = False) -> list[Device]:
+    async def connect_missing(self, scan_timeout: float | None = None, quiet: bool = False,
+                              interrupt: asyncio.Event | None = None) -> list[Device]:
         """Try again for strips that are not connected (switched on later, back in range...); a strip
         that connects gets the group's last settings. Returns the strips that connected."""
         async with self._lock:
@@ -765,7 +773,7 @@ class Group:
                 self._changed()
 
             try:
-                await self._find_and_connect(missing, scan_timeout, quiet, ready)
+                await self._find_and_connect(missing, scan_timeout, quiet, ready, interrupt)
             finally:
                 self.searching = False
                 self._changed()
@@ -796,10 +804,18 @@ class Group:
                 with contextlib.suppress(asyncio.TimeoutError):  # a drop wakes us at once
                     await asyncio.wait_for(self._lost.wait(), timeout=3)
                 continue
-            # first try a moment after a drop (the old connection is still being torn down), then back off
-            await asyncio.sleep(self.RETRY_DELAYS[min(failed, len(self.RETRY_DELAYS)) - 1] if failed else self.SETTLE)
+            if failed:  # back off from a strip that stays away; another strip dropping meanwhile cuts this short
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._lost.wait(),
+                                           timeout=self.RETRY_DELAYS[min(failed, len(self.RETRY_DELAYS)) - 1])
+            if self._lost.is_set():  # a strip has just dropped: it usually comes straight back
+                failed = 0
+            if not failed:
+                await asyncio.sleep(self.SETTLE)  # the old connection is still being torn down
+            self._lost.clear()  # from here on, a drop cuts this round's scan short
+            missing = [d for d in self.devices if d not in self.clients]
             try:
-                new = await self.connect_missing(self.RECONNECT_SCAN, quiet=True)
+                new = await self.connect_missing(self.RECONNECT_SCAN, quiet=True, interrupt=self._lost)
             except Exception as e:  # noqa: BLE001 - keep trying whatever happens
                 if self.verbose:
                     log(f"lightctl: reconnect attempt failed: {e}")
@@ -807,7 +823,7 @@ class Group:
             if new:
                 log(f"reconnected: {', '.join(d.name for d in new)}")
                 told -= {d.name for d in new}
-            still = [d for d in self.devices if d not in self.clients]
+            still = [d for d in missing if d not in self.clients]  # one that dropped meanwhile is tried next
             failed = failed + 1 if still else 0
             for d in still:
                 if d.name not in told:
@@ -858,12 +874,18 @@ class Group:
     # ---------- finding and connecting ----------
 
     async def _find_and_connect(self, devices: list[Device], scan_timeout: float | None = None,
-                                quiet: bool = False, ready=None) -> dict:
+                                quiet: bool = False, ready=None, interrupt: asyncio.Event | None = None) -> dict:
         """Connect to `devices`; returns {device: client}, and hands each batch of new connections to
         `ready` (async) as it comes. Windows first connects straight to every strip it has heard
         before: it then listens for that one strip much harder than a general scan does (1-2 s
         instead of up to half a minute through a weak adapter), while a strip Windows doesn't know
-        fails at once. The rest are found with one scan for all of them."""
+        fails at once. The rest are found with one scan for all of them.
+
+        With `ready` (the UI and the keeper, which try again for whatever is still missing), the scan
+        ends FIND_GRACE after the first strip is heard instead of waiting out the timeout for one that
+        is switched off. A one-off command (no `ready`) waits for every strip. `interrupt` (the
+        keeper's drop event) ends the scan early, so a strip that drops meanwhile is looked for
+        straight away rather than after this scan."""
         clients: dict = {}
         if IS_WINDOWS:
             direct = await asyncio.gather(*(self._connect(d, BLEDevice(d.addr, d.name, None), retries=1,
@@ -879,25 +901,28 @@ class Group:
         want = {d.addr for d in devices}
         found: dict[str, object] = {}
         heard: set[str] = set()  # every Bluetooth LE device the scan heard, strip or not
-        all_found = asyncio.Event()
 
         def seen(dev, adv) -> None:
             a = dev.address.upper()
             heard.add(a)
             if a in want and a not in found:
                 found[a] = dev
-                if len(found) == len(want):
-                    all_found.set()
 
+        loop = asyncio.get_running_loop()
+        end = loop.time() + (scan_timeout or self.SCAN_TIMEOUT)
         async with BleakScanner(detection_callback=seen):  # one scan finds every strip
-            try:
-                await asyncio.wait_for(all_found.wait(), timeout=scan_timeout or self.SCAN_TIMEOUT)
-            except asyncio.TimeoutError:
-                pass
+            while len(found) < len(want) and loop.time() < end:
+                if interrupt is not None and interrupt.is_set():
+                    break  # the keeper: another strip has just dropped - start again with it included
+                if found and ready is not None:  # set when the first strip is heard; later passes keep it
+                    end = min(end, loop.time() + self.FIND_GRACE)
+                await asyncio.sleep(0.05)
+        # Nothing heard at all is only suspicious while no strip is connected: a connected strip doesn't
+        # broadcast, and one connected through this adapter shows that it hears Bluetooth LE.
+        why = NOT_FOUND if heard or clients or self.clients else NO_LE_DEVICES
         for d in devices:
             if d.addr not in found and not quiet:
-                self._warn(d, "not found (" + ("switched off, out of range, or connected to the phone app "
-                                               "or another computer?" if heard else NO_LE_DEVICES) + ")")
+                self._warn(d, f"not found ({why})")
         scanned = await asyncio.gather(*(self._connect(d, found[d.addr], quiet=quiet)
                                          for d in devices if d.addr in found))
         batch = {d: c for d, c in zip([d for d in devices if d.addr in found], scanned) if c is not None}
@@ -1103,11 +1128,13 @@ async def scan(seconds: float) -> None:
     hits = [(d, adv) for d, adv in found.values()
             if (d.name or "").upper().startswith(NAME_PREFIXES)]
     if not found:
-        print(f"No Bluetooth LE devices found at all: {NO_LE_DEVICES.split(' - ', 1)[1]}.")
+        print("No Bluetooth LE devices heard at all. A strip that is connected (to the phone app, another "
+              "computer or a running lightctl) doesn't broadcast, so no scan can see it. If the strips are on "
+              f"and not connected to anything, {ADAPTER_HINT}.")
         return
     if not hits:
-        print(f"No ELK/MELK-style devices among the {len(found)} Bluetooth LE devices found. Is a strip switched "
-              "off, out of range, or connected to the phone app or another computer?")
+        print(f"No ELK/MELK-style devices among the {len(found)} Bluetooth LE devices heard. Is a strip "
+              + NOT_FOUND)
         return
     saved = {d.addr: d.name for d in load_devices().values()}
     for d, adv in sorted(hits, key=lambda x: -x[1].rssi):
