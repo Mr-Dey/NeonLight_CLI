@@ -14,9 +14,10 @@ and several strips at once, in a command line and an interactive terminal UI.
 
 Developed on Garuda Linux (KDE Wayland, PipeWire) with Python 3.14 and
 [bleak](https://github.com/hbldh/bleak). The Windows back-ends are covered by tests with
-stand-ins for the Windows libraries. On a real Windows 11 PC the tests pass and audio capture
-works. Bluetooth hasn't been tested there yet, because that PC's USB dongle can't scan for LE
-devices (see [Bluetooth adapters](#bluetooth-adapters)).
+stand-ins for the Windows libraries. On a real Windows 11 PC the tests pass, audio capture
+works, and the strips are found, set and streamed to (about 10 frames/s per strip, as on Linux)
+once the PC has a Bluetooth adapter that can scan for LE devices (see
+[Bluetooth adapters](#bluetooth-adapters)).
 
 ## Features
 
@@ -125,6 +126,11 @@ Get-PnpDevice -Class Bluetooth -PresentOnly | Where-Object InstanceId -like 'USB
 similar chip instead: for example a Realtek RTL8761B dongle such as the TP-Link UB500, or the
 Bluetooth built into many laptops and Wi-Fi cards. Unplug the old dongle (Windows uses one
 Bluetooth adapter at a time), then pair your Bluetooth speakers or headphones again.
+
+Confirmed working on Windows 11: a Wi-Fi 6 + Bluetooth USB stick with an AICSemi AIC8800 chip
+(USB ID `A69C:8D81`). A dongle plugged into the back of a PC tower can hear the strips only
+weakly: if a strip is missed or drops out, a short USB extension cable that brings the dongle
+to the front of the desk helps.
 
 ### Windows test checklist
 

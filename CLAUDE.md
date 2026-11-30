@@ -24,11 +24,14 @@ protocol). This file is for the next Claude session.
     raw WinRT `BluetoothLEAdvertisementWatcher` gets nothing, active or passive.
     - Windows can still connect to an LE device it heard recently. Its cache of unpaired LE
       devices expires, though, so connecting by address isn't a workaround (tried and dropped).
-    - The user needs a different adapter (README "Bluetooth adapters"). Retest everything with
-      Bluetooth once it's in.
-  - The PC has no saved strips of its own: run `--add-device ... --order rgb` there.
-- Testing over SSH runs in session 0. Bluetooth scanning and screen capture don't work there,
-  so ask the user to run those tests in their own window.
+    - **Replaced (2026-11-30)** with an AICSemi AIC8800 Wi-Fi 6 + Bluetooth stick
+      (`VID_A69C&PID_8D81`). It scans and connects: `--scan` found the monitor strip, `--color`
+      worked, and a LiveFeed stream ran at 9.9 frames/s with an RTT of about 200 ms, as on Linux.
+      Reception at the PC is weak (about -87 dBm against -65 dBm at the Linux laptop).
+  - Both strips are saved on the PC with `--order rgb`.
+- Testing over SSH runs in session 0. With the new adapter, Bluetooth scanning and connecting
+  work there. Screen capture doesn't (that is the session 0 desktop), so ask the user to test
+  screen sync and the UI in their own window.
 - One change was made just before the handoff: `DEFAULT_ORDER` is now `rgb`. It was `gbr`, which
   had been stale since the monitor strip's wiring was stored on its controller. Before the change,
   a machine with no saved strips, or a strip added without `--order`, got gbr-ordered colours, so
