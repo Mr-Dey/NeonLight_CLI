@@ -308,11 +308,19 @@ class FakeScanner:
 
 
 class FakeBleakClient(FakeClient):
+    """Connects to scanned strips; to one given only by its address (details None, Windows) only if
+    Windows already knows it."""
+    known: set = set()
+    made: list = []
+
     def __init__(self, device, timeout, disconnected_callback=None):
         super().__init__()
         self.device, self.is_connected, self.on_drop = device, False, disconnected_callback
+        FakeBleakClient.made.append(device)
 
     async def connect(self):
+        if getattr(self.device, "details", "scan record") is None and self.device.address not in self.known:
+            raise RuntimeError(f"Device with address {self.device.address} was not found.")
         self.is_connected = True
 
     async def disconnect(self):
@@ -331,15 +339,18 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         G = L.Group
-        self.saved = (L.BleakScanner, L.BleakClient, L.log, G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS)
-        L.BleakScanner, L.BleakClient = FakeScanner, FakeBleakClient
+        self.saved = (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS,
+                      G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS)
+        L.BleakScanner, L.BleakClient, L.IS_WINDOWS = FakeScanner, FakeBleakClient, False
         G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS = 0.2, 0.1, (0.05,)
+        FakeBleakClient.known, FakeBleakClient.made = set(), []
         self.warnings: list[str] = []
         L.log = lambda msg, err=True: self.warnings.append(msg)
 
     def tearDown(self):
         G = L.Group
-        L.BleakScanner, L.BleakClient, L.log, G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS = self.saved
+        (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS,
+         G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS) = self.saved
 
     async def connect(self, heard: list) -> L.Group:
         FakeScanner.heard = heard
@@ -369,6 +380,31 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
         for w in self.warnings:
             self.assertIn("no Bluetooth LE device was heard at all", w)
             self.assertIn("'Bluetooth adapters'", w)
+
+    async def test_windows_connects_straight_to_a_strip_it_knows(self):
+        L.IS_WINDOWS = True
+        FakeBleakClient.known = {self.ROOM.addr}
+        g = await self.connect([])  # the scan hears nothing at all
+        self.assertEqual(g.live, [self.ROOM])
+        self.assertIsNone(g.clients[self.ROOM].device.details)  # straight from the address
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("monitor: not found (no Bluetooth LE device was heard at all", self.warnings[0])
+
+    async def test_windows_strip_joins_before_the_scan_for_another_ends(self):
+        L.IS_WINDOWS = True
+        FakeBleakClient.known = {self.MON.addr}
+        FakeScanner.heard = []
+        g = L.Group([self.MON, self.ROOM])
+        task = asyncio.create_task(g.connect_missing(scan_timeout=2.0))
+        await self.until(lambda: self.MON in g.clients, seconds=1.0)  # while the room strip is scanned for
+        self.assertFalse(task.done())
+        self.assertEqual(await task, [self.MON])
+
+    async def test_linux_needs_the_scan(self):
+        FakeBleakClient.known = {self.ROOM.addr}
+        g = await self.connect([])
+        self.assertEqual(g.live, [])
+        self.assertEqual(FakeBleakClient.made, [])  # BlueZ needs the scan record to connect
 
     async def test_a_dropped_strip_reconnects_with_the_last_settings(self):
         g = await self.connect(self.BOTH)

@@ -42,6 +42,7 @@ import sys
 import time
 
 from bleak import BleakClient, BleakScanner
+from bleak.backends.device import BLEDevice
 
 
 IS_WINDOWS = sys.platform == "win32"
@@ -693,8 +694,10 @@ class Group:
     # command byte (frame[2]) -> what it sets; the newest frame of each is replayed on reconnect.
     # Never wiring (81), LED count (21), clock (83) or timers (82): those are stored settings.
     REPLAYED = {0x04: "power", 0x01: "brightness", 0x03: "effect", 0x02: "speed", 0x05: "colour"}
-    SCAN_TIMEOUT = 10.0
-    RECONNECT_SCAN = 6.0
+    # a weak Windows adapter can need 5-25 s to hear a strip in a scan (laptop on Linux: ~1 s)
+    SCAN_TIMEOUT = 15.0 if IS_WINDOWS else 10.0
+    RECONNECT_SCAN = 10.0 if IS_WINDOWS else 6.0
+    DIRECT_TIMEOUT = 8.0  # Windows: connecting straight to a known strip
     RETRY_DELAYS = (2.0, 4.0, 8.0, 15.0, 20.0)  # after 1, 2, 3... failed reconnect rounds
 
     def __init__(self, devices: list[Device], verbose: bool = False) -> None:
@@ -751,17 +754,21 @@ class Group:
                 return []
             self.searching = True
             self._changed()
-            found: dict = {}
+            new: list[Device] = []
+
+            async def ready(found: dict) -> None:  # each strip joins as soon as it is connected
+                await asyncio.sleep(0.3)  # let the controllers settle
+                await self._replay(found)  # before streams reach them: their next frame must win
+                self.clients.update(found)
+                new.extend(found)
+                self._changed()
+
             try:
-                found = await self._find_and_connect(missing, scan_timeout, quiet)
-                if found:
-                    await asyncio.sleep(0.3)  # let the controllers settle
-                    await self._replay(found)  # before streams reach them: their next frame must win
+                await self._find_and_connect(missing, scan_timeout, quiet, ready)
             finally:
                 self.searching = False
-            self.clients.update(found)
-            self._changed()
-            return [d for d in missing if d in found]
+                self._changed()
+            return new
 
     def keep_connected(self) -> None:
         """From now on, reconnect strips that drop out or are missing, in the background."""
@@ -847,8 +854,24 @@ class Group:
     # ---------- finding and connecting ----------
 
     async def _find_and_connect(self, devices: list[Device], scan_timeout: float | None = None,
-                                quiet: bool = False) -> dict:
-        """Scan once for `devices` and connect to those found; returns {device: client}."""
+                                quiet: bool = False, ready=None) -> dict:
+        """Connect to `devices`; returns {device: client}, and hands each batch of new connections to
+        `ready` (async) as it comes. Windows first connects straight to every strip it has heard
+        before: it then listens for that one strip much harder than a general scan does (1-2 s
+        instead of up to half a minute through a weak adapter), while a strip Windows doesn't know
+        fails at once. The rest are found with one scan for all of them."""
+        clients: dict = {}
+        if IS_WINDOWS:
+            direct = await asyncio.gather(*(self._connect(d, BLEDevice(d.addr, d.name, None), retries=1,
+                                                          quiet=True, timeout=self.DIRECT_TIMEOUT)
+                                            for d in devices))
+            batch = {d: c for d, c in zip(devices, direct) if c is not None}
+            devices = [d for d in devices if d not in batch]
+            if batch and ready is not None:
+                await ready(batch)
+            clients.update(batch)
+            if not devices:
+                return clients
         want = {d.addr for d in devices}
         found: dict[str, object] = {}
         heard: set[str] = set()  # every Bluetooth LE device the scan heard, strip or not
@@ -871,14 +894,18 @@ class Group:
             if d.addr not in found and not quiet:
                 self._warn(d, "not found (" + ("switched off, out of range, or connected to the phone app "
                                                "or another computer?" if heard else NO_LE_DEVICES) + ")")
-        clients = await asyncio.gather(*(self._connect(d, found[d.addr], quiet=quiet)
+        scanned = await asyncio.gather(*(self._connect(d, found[d.addr], quiet=quiet)
                                          for d in devices if d.addr in found))
-        return {d: c for d, c in zip([d for d in devices if d.addr in found], clients) if c is not None}
+        batch = {d: c for d, c in zip([d for d in devices if d.addr in found], scanned) if c is not None}
+        if batch and ready is not None:
+            await ready(batch)
+        clients.update(batch)
+        return clients
 
-    async def _connect(self, d: Device, ble_device, retries: int = 3, quiet: bool = False):
+    async def _connect(self, d: Device, ble_device, retries: int = 3, quiet: bool = False, timeout: float = 15.0):
         last: Exception | None = None
         for attempt in range(retries):
-            client = BleakClient(ble_device, timeout=15,
+            client = BleakClient(ble_device, timeout=timeout,
                                  disconnected_callback=lambda c, d=d: self._drop(d, c, "connection lost"))
             try:
                 await client.connect()
@@ -2085,7 +2112,7 @@ def main() -> None:
         list_windows()
         return
     if a.scan:
-        run(scan(8))
+        run(scan(20 if IS_WINDOWS else 8))
         return
     devices = resolve_targets(a.targets, a.order)
     if a.set_wiring:
