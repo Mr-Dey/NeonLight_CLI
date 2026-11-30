@@ -15,9 +15,9 @@ and several strips at once, in a command line and an interactive terminal UI.
 Developed on Garuda Linux (KDE Wayland, PipeWire) with Python 3.14 and
 [bleak](https://github.com/hbldh/bleak). The Windows back-ends are covered by tests with
 stand-ins for the Windows libraries. On a real Windows 11 PC the tests pass, audio capture
-works, and the strips are found, set and streamed to (about 10 frames/s per strip, as on Linux)
-once the PC has a Bluetooth adapter that can scan for LE devices (see
-[Bluetooth adapters](#bluetooth-adapters)).
+works, and the strips are found, set and streamed to, once the PC has a Bluetooth adapter that
+can scan for LE devices (see [Bluetooth adapters](#bluetooth-adapters)). Windows 11 even gets
+about 30 updates/s per strip, against about 10 on Linux (see "Protocol").
 
 ## Features
 
@@ -167,10 +167,16 @@ lightctl            # or: lightctl --ui, or lightctl --ui -D monitor
 | 4 Screen | screen sync switch; fade, colour boost, dark-scene glow, whole screen or edges |
 | 5 Animations | rainbow, breathe, fire or police, with speed |
 | 6 Timers | read, set and enable the on/off timers; sync clocks |
-| 7 Strips | include or leave out each strip; connection status; reconnect |
+| 7 Strips | include or leave out each strip; connection status; reconnect now |
 
 Keys: `1`–`7` switch tabs, arrows move between items and change sliders, Enter/Space presses,
-`x` stops the running mode, `o` toggles power, `r` reconnects, `q` quits. The mouse works too.
+`x` stops the running mode, `o` toggles power, `r` searches for missing strips now, `q` quits.
+The mouse works too.
+
+Strips reconnect by themselves: one that drops out (switched off, out of range) or wasn't
+found at the start is searched for in the background, and when it's back it gets the last
+power, brightness, colour or effect, and speed, and joins whatever mode is running. The
+long-running CLI modes (`--screen`, `--music`, `--animate`, `--tour`) do the same.
 
 Only one mode (music, screen sync, animation or effect tour) runs at a time; turning one on
 switches the others off. The UI keeps one Bluetooth connection to every strip, so a colour change
@@ -305,11 +311,13 @@ screen-sharing indicator.
 
 **Windows:** `mss` grabs the primary monitor (or `--capture monitor:N`, or a window with
 `--capture "window:part of the title"`; plain `--capture window` follows the next window you
-click). Pillow shrinks each grab with a box filter, which is the same true area average. A window
-is captured as it appears on screen, so keep it uncovered; while it's minimised the strip dims.
-Grabs run at up to 15 frames/s (the link carries ~10-16 updates/s anyway).
+click). Pillow shrinks each grab with a box filter, which is the same true area average, working
+on the grabbed pixels in place (about 9 ms for a 2560×1440 screen). A window is captured as it
+appears on screen, so keep it uncovered; while it's minimised the strip dims. The screen is
+grabbed 20-30 times a second, whatever the update rate, since a slower grab only adds delay. If
+grabbing gets expensive, the rate drops so that it never takes more than 40 % of one CPU core.
 
-On Linux, GStreamer receives the PipeWire stream (at most 20 frames/s), shrinks each frame to 48×27
+On Linux, GStreamer receives the PipeWire stream (20 frames/s), shrinks each frame to 48×27
 with an area-averaging filter (`bilinear2`, so every cell is the true average of its part of
 the screen) and hands it to Python. `--capture window` shares a single window instead of the
 monitor, so a video that isn't full screen isn't mixed with the desktop.
@@ -340,10 +348,21 @@ GATT service `fff0`, write characteristic `fff3`. Each command is 9 bytes,
 `7e <len> <cmd> … ef`, written **with response** (unacknowledged writes were
 silently dropped).
 
-Streams (music, screen, animations) are limited by the link: the strips ask for a ~75-90 ms
-connection interval and take about one write per interval, so only **about 10-13 writes/s**
-get through (it varies with the radio environment). Unacknowledged writes queue up instantly,
-so sending faster than that makes a strip lag further and further behind.
+Streams (music, screen, animations) are limited by the link: a strip takes about one write per
+connection event, and it only listens at some of them (it asks for "peripheral latency"). So on
+Linux an acknowledged write takes 120-250 ms and only **about 10 writes/s** get through (it varies
+with the radio environment). Unacknowledged writes queue up instantly, so sending faster than
+that makes a strip lag further and further behind.
+
+**Windows 11** asks each strip for the ThroughputOptimized connection parameters right after
+connecting: a 15 ms interval with no peripheral latency. The strips accept them, so a round
+trip takes 25-60 ms and **about 30-40 writes/s** get through: a 30 per second stream arrives
+whole, with much less delay. (`-v` logs each strip's interval. BlueZ on Linux only lets root
+change it: `tools/linkspeed.py`.)
+
+On Windows, lightctl also connects straight to a strip that Windows has heard before. Windows
+then listens for that one strip much harder than a general scan does: 0-2 s instead of the
+5-25 s a scan can take through a weak adapter.
 
 So every strip gets its own sender (`LiveFeed`). The mode (screen, music, animation) just
 publishes the newest frame. Each sender takes the newest frame whenever its own link has
@@ -352,7 +371,8 @@ about two connection intervals, which tells the sender how far apart to space th
 unacknowledged writes in between (at 80 % of what that link carries). The round trips also
 show how late each strip displays a frame: a strip whose link answers faster gets a
 correspondingly older frame, so all strips change colour at the same moment.
-Measured on the two test strips: 9-10 updates/s each, aligned to within ~15 ms on average.
+Measured on the two test strips from Linux: 9-10 updates/s each, aligned to within ~15 ms on
+average. From Windows 11 with the faster connection: 29 of 30 frames/s, round trip 25-60 ms.
 `tools/linkspeed.py` (run with sudo) shows the negotiated interval and tries a faster one.
 
 | Action          | Frame                                   | Notes                                       |

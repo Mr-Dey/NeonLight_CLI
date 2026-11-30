@@ -25,9 +25,19 @@ protocol). This file is for the next Claude session.
     - Windows can still connect to an LE device it heard recently. Its cache of unpaired LE
       devices expires, though, so connecting by address isn't a workaround (tried and dropped).
     - **Replaced (2026-11-30)** with an AICSemi AIC8800 Wi-Fi 6 + Bluetooth stick
-      (`VID_A69C&PID_8D81`). It scans and connects: `--scan` found the monitor strip, `--color`
-      worked, and a LiveFeed stream ran at 9.9 frames/s with an RTT of about 200 ms, as on Linux.
-      Reception at the PC is weak (about -87 dBm against -65 dBm at the Linux laptop).
+      (`VID_A69C&PID_8D81`). It scans and connects. Reception at the PC is weak (about -85 dBm,
+      against -65 dBm at the Linux laptop), so a scan needs 5-25 s to hear a strip. Connecting
+      straight from the address takes 0-2 s, so Windows now does that first (`Group`).
+  - **Screen-mode delay and drops (2026-11-30).** The user reported lights lagging the screen,
+    frequent disconnects and no automatic reconnect. Fixes, on branch `screen-delay-reconnect`:
+    - the screen is grabbed 20-30 times a second, faster and cheaper;
+    - on Windows 11 each strip is asked for ThroughputOptimized parameters: 15 ms interval, no
+      peripheral latency. The round trip went from about 200 ms to 25-60 ms and a 30/s stream
+      arrives whole. Before, the strip had been answering only every ~200 ms;
+    - the Group's keeper reconnects strips in about 1.5 s and replays their settings.
+
+    All of this was verified from SSH on the monitor strip. Screen sync in the user's desktop
+    session is still to be confirmed by the user.
   - Both strips are saved on the PC with `--order rgb`.
 - Testing over SSH runs in session 0. With the new adapter, Bluetooth scanning and connecting
   work there. Screen capture doesn't (that is the session 0 desktop), so ask the user to test
@@ -138,9 +148,10 @@ Console and launcher:
   app's code, and the README "Protocol" section has the full table.
 - **Acked writes for single commands.** Single commands use acknowledged writes, because
   unacknowledged ones were dropped on Linux.
-- **Link speed.** The link carries about one write per connection event: about 9-10 frames/s per
-  strip on Linux, with an acked round trip of about 150-200 ms. The user wants 30-60 fps, which
-  needs a shorter connection interval (see Open items).
+- **Link speed.** The link carries about one write per connection event, and the strips ask for
+  peripheral latency, so they listen only now and then. On Linux that means about 9-10 frames/s
+  per strip, with an acked round trip of about 120-250 ms. On Windows 11 the ThroughputOptimized
+  request (no peripheral latency, 15 ms) gives about 30-40 frames/s with a round trip of 25-60 ms.
 - **The decompiled app.** It is not in the repo; never commit the APK or its decompile. To look
   again, pull the APK from the user's phone with adb and run jadx (ask first). The key places are:
   - `com.easylink.colorful.service.BluetoothLEService` (frames);
@@ -153,10 +164,17 @@ Console and launcher:
 - **lightctl.py**: the CLI, the protocol and everything shared.
   - **Frames and strips.** The `cmd_*` frame builders start at line 300. `Device`,
     `load_devices` and `resolve_targets` follow at about line 609.
-  - **`Group`** (lightctl.py:679) does one scan, then connects to the strips in parallel.
-    `write(pkt, ack)` sends to every strip not left out. `pkt` can be a function Device -> bytes,
-    for per-strip colour order. `delivered` counts stream frames per strip, and the UI shows that
-    rate.
+  - **`Group`** connects to the strips. On Windows it first connects straight to the strips
+    Windows knows, then does one scan for the rest.
+    - `write(pkt, ack)` sends to every strip not left out. `pkt` can be a function Device ->
+      bytes, for per-strip colour order.
+    - `write` remembers the newest frame of each replayable command (power, brightness, effect,
+      speed, colour), so it can be replayed later.
+    - `keep_connected()` (UI and long-running modes) starts a keeper. The keeper hears drops
+      through bleak's disconnected callback and reconnects with backoff. A strip that comes back
+      gets the replayed settings before it rejoins the live list.
+    - `_fast_link` asks Windows 11 for ThroughputOptimized connection parameters.
+    - `delivered` counts stream frames per strip, and the UI shows that rate.
   - **`LiveFeed`** (lightctl.py:778) carries every stream: screen sync, music and animations.
     - Each strip has its own sender, which always takes the newest frame.
     - One write in 8 is acknowledged, to measure the round trip. The unacknowledged writes are
@@ -222,12 +240,11 @@ Console and launcher:
 1. **Windows.** Find and fix what "not working correctly" means (see above).
 2. **Linux.** The user still has to confirm that the strips now change together in screen sync
    (LiveFeed, 9c167be).
-3. **30-60 fps.** The link limits each strip to about 10 frames/s, so this needs a shorter
-   connection interval. The strip may refuse one either way.
-   - Linux: `tools/linkspeed.py` (sudo) asks for a 7.5-15 ms interval.
-   - Windows (an unverified idea): Windows 11 has
-     `BluetoothLEDevice.RequestPreferredConnectionParameters(ThroughputOptimized)`. Check that the
-     installed winrt package exposes it, and how to reach the BluetoothLEDevice behind bleak's
-     client.
+3. **30-60 fps.**
+   - **Windows 11: done.** The ThroughputOptimized request gets about 30-40 frames/s per strip
+     (`Group._fast_link`).
+   - **Linux: still about 10/s.** The strips ask for peripheral latency, and BlueZ only lets
+     root change connection parameters. `tools/linkspeed.py` (sudo) asks for a 7.5-15 ms
+     interval, but should also ask for latency 0.
 4. **Controller microphone.** The controller's own microphone mode never reacted to sound on this
    unit. Nobody has checked whether it works with the phone app.
