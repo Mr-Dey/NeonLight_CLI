@@ -26,14 +26,14 @@ class FakeClient:
 
 
 class FakeGroup(L.Group):
-    async def connect_missing(self):
+    async def connect_missing(self, scan_timeout=None, quiet=False):
         new = [d for d in self.devices if d not in self.clients]
         for d in new:
             self.clients[d] = FakeClient()
         return new
 
     async def __aexit__(self, *exc):
-        pass
+        await self.stop_keeping()
 
 
 DEVICES = [L.Device("monitor", "AA:BB:CC:DD:EE:01", "gbr"), L.Device("room", "AA:BB:CC:DD:EE:02", "rgb")]

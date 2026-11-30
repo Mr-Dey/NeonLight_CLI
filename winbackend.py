@@ -350,10 +350,25 @@ class WinScreenCapture:
             return None
         return {"left": left, "top": top, "width": right - left, "height": bottom - top}
 
+    CPU_BUDGET = 0.4  # grabbing may take at most this share of one core; the rate drops to fit
+
+    def shrink(self, shot) -> bytes:
+        """A grabbed BGRX screenshot -> w x h RGB bytes, each pixel the exact average of its screen
+        area. The pixels are box-filtered in place, read as RGBX (red and blue swapped: no copy and
+        no conversion of the full frame), and red and blue are swapped back on the tiny result."""
+        from PIL import Image
+        raw = getattr(shot, "raw", None)
+        img = Image.frombuffer("RGBX", tuple(shot.size), raw if raw is not None else shot.bgra, "raw", "RGBX", 0, 1)
+        b, g, r, _ = img.resize((self.w, self.h), Image.Resampling.BOX).split()
+        return Image.merge("RGB", (r, g, b)).tobytes()
+
     def _run(self) -> None:
         try:
             mss = _need("mss", "mss")
-            from PIL import Image
+            _need("PIL", "Pillow")
+            for mod in ("mss.windows.gdi", "mss.windows"):  # no CAPTUREBLT: faster, and no cursor flicker
+                with contextlib.suppress(Exception):
+                    setattr(__import__(mod, fromlist=["x"]), "CAPTUREBLT", 0)
             with _mss(mss) as sct:  # also makes the process per-monitor DPI aware
                 mons = sct.monitors
                 if self.monitor_index and 1 <= self.monitor_index < len(mons):
@@ -363,17 +378,21 @@ class WinScreenCapture:
                     at_origin = [m for m in mons[1:] if (m["left"], m["top"]) == (0, 0)]
                     mon = (primary or at_origin or mons[1:2] or mons)[0]
                 black = bytes(self.w * self.h * 3)
+                work = 0.0  # typical seconds per grab
+                n = 0
                 while not self.stop_evt.is_set():
                     t = time.monotonic()
                     region = self._region(sct, mon)
-                    if region is None:
-                        frame = black
-                    else:
-                        shot = sct.grab(region)
-                        img = Image.frombytes("RGB", tuple(shot.size), shot.bgra, "raw", "BGRX")
-                        frame = img.resize((self.w, self.h), Image.Resampling.BOX).tobytes()
+                    frame = black if region is None else self.shrink(sct.grab(region))
                     self.loop.call_soon_threadsafe(self._put, frame)
-                    self.stop_evt.wait(max(0.0, 1 / self.fps - (time.monotonic() - t)))
+                    took = time.monotonic() - t
+                    work = took if n == 0 else 0.8 * work + 0.2 * took
+                    n += 1
+                    if self.verbose and n % 100 == 0:
+                        self.log(f"screen grab: {work * 1000:.0f} ms each, "
+                                 f"{1 / max(1 / self.fps, work / self.CPU_BUDGET):.0f} per second")
+                    interval = max(1 / self.fps, work / self.CPU_BUDGET)
+                    self.stop_evt.wait(max(0.0, interval - took))
         except BaseException as e:  # noqa: BLE001 - reported by frame()
             with contextlib.suppress(RuntimeError):
                 self.loop.call_soon_threadsafe(self._put, e)

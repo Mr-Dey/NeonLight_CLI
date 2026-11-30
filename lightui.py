@@ -37,7 +37,7 @@ DEFAULTS = {
     "music_style": "animated", "music_source": "system", "music_effect": "random", "music_switch": "beat",
     "music_floor": 5,
     "screen_smooth": 0.12, "screen_saturation": 1.3, "screen_region": "full", "screen_floor": 5,
-    "screen_gain": 1.25, "screen_fps": 12,
+    "screen_gain": 1.25, "screen_fps": 30,
     "screen_sample": "dominant", "screen_capture": "monitor", "screen_led_gamma": 1.0,
     "screen_monitor": 0, "screen_window": "",  # Windows: which monitor (0 = primary) / window title
     "animation": "rainbow", "anim_period": 6.0,
@@ -52,7 +52,7 @@ MUSIC_STYLES = {
 TABS = ["light", "effects", "music", "screen", "anim", "timers", "strips"]
 
 
-SCREEN_RATES = [10, 12, 15, 20, 30, 60]
+SCREEN_RATES = [20, 30, 60]  # the screen is grabbed at least 20 times a second
 CHOICES = {"music_style": list(MUSIC_STYLES), "music_switch": ["beat", "8", "15", "never"],
            "screen_fps": SCREEN_RATES, "screen_sample": list(L.SAMPLE_MODES),
            "screen_capture": ["monitor", "window"],
@@ -291,7 +291,7 @@ class LightUI(App):
                         yield Level(s["screen_gain"], 0.5, 3.0, 0.05, "{:.2f}x", id="screen-gain")
                     with Horizontal(classes="row"):
                         yield Label("Update rate", classes="lbl")
-                        yield Select([(f"{r} per second" + (" (default)" if r == 12 else ""), r)
+                        yield Select([(f"{r} per second" + (" (default)" if r == 30 else ""), r)
                                       for r in SCREEN_RATES], value=s["screen_fps"], allow_blank=False,
                                      id="screen-fps")
                     with Horizontal(classes="row"):
@@ -431,6 +431,7 @@ class LightUI(App):
         self.fill_effects()
         self.refresh_status()
         self.set_interval(3, self.check_strips)
+        self.group.listener = self.refresh_status  # strips dropping out / reconnecting in the background
         self.connect()
 
     def log_line(self, msg: str, err: bool = True) -> None:
@@ -446,7 +447,8 @@ class LightUI(App):
             elif d in self.group.clients:
                 parts.append(f"[green]●[/] {d.name}")
             else:
-                parts.append(f"[red]●[/] {d.name}" + (" [dim]connecting…[/]" if self.connecting else ""))
+                busy = self.connecting or self.group.searching
+                parts.append(f"[red]●[/] {d.name} [dim]" + ("searching…" if busy else "retrying soon") + "[/]")
         mode = self.MODE_NAMES.get(self.mode_name or "", "")
         rate = "".join(f" · {k} {v:.1f}/s" for k, v in self.rates.items()) if mode else ""
         status = "   ".join(parts) + ("   │   [b]" + mode + "[/] running" + rate + "  (x to stop)" if mode else "")
@@ -472,11 +474,13 @@ class LightUI(App):
         if new:
             self.sent.clear()
             self.log_line(f"connected: {', '.join(d.name for d in new)}")
+        missing = [d.name for d in self.devices if d not in self.group.clients]
+        if missing:
+            self.log_line(f"still looking for {', '.join(missing)} in the background")
+        self.group.keep_connected()  # from now on, dropped or missing strips reconnect by themselves
         self.refresh_status()
 
     def check_strips(self) -> None:
-        for d in self.group.prune():
-            self.log_line(f"lightctl: {d.name}: connection lost (press r to reconnect)")
         now = asyncio.get_running_loop().time()
         snap = dict(self.group.delivered)
         if self.mode_name and self._rate_mark is not None and now > self._rate_mark[0]:
@@ -495,7 +499,7 @@ class LightUI(App):
 
     def ready(self) -> bool:
         if not self.group.clients:
-            self.log_line("lightctl: no strip connected yet (press r to reconnect)")
+            self.log_line("lightctl: no strip connected yet - still searching in the background (r: search now)")
             return False
         return True
 

@@ -579,7 +579,7 @@ async def tour(devices: list[Device], filter_: str | None, interval: float, spee
                 items.append((f"{group}:{i}", name, mid))
     if not items:
         raise SystemExit(f"lightctl: no effects match {filter_!r} (see --list-modes)")
-    async with _connected(devices, verbose) as g:
+    async with _connected(devices, verbose, keep=True) as g:
         await g.write(cmd_power(True))
         if speed is None and len(g.live) > 1:
             speed = SYNC_SPEED
@@ -669,25 +669,47 @@ def resolve_targets(spec: str | None, order: str | None = None) -> list[Device]:
 
 
 @contextlib.asynccontextmanager
-async def _connected(target, verbose: bool = False):
-    """A device list -> connect for the duration; an already connected Group (the UI) -> use it as is."""
+async def _connected(target, verbose: bool = False, keep: bool = False):
+    """A device list -> connect for the duration; an already connected Group (the UI) -> use it as is.
+    keep: long-running modes - reconnect strips that drop out (or weren't found) in the background."""
     if isinstance(target, Group):
         yield target
     else:
         async with Group(target, verbose) as g:
+            if keep:
+                g.keep_connected()
             yield g
 
 
 class Group:
     """Connections to one or more strips. Every write goes to all of them at the same moment
     (colours re-ordered for each strip's wiring). A strip that can't be reached, or drops out,
-    is skipped with a warning while the others carry on."""
+    is skipped with a warning while the others carry on.
+
+    With keep_connected() (the UI and the long-running modes), strips that drop out or weren't
+    found are reconnected in the background for as long as the group is open, and a strip that
+    comes back is given the group's last power / brightness / effect / speed / colour."""
+
+    # command byte (frame[2]) -> what it sets; the newest frame of each is replayed on reconnect.
+    # Never wiring (81), LED count (21), clock (83) or timers (82): those are stored settings.
+    REPLAYED = {0x04: "power", 0x01: "brightness", 0x03: "effect", 0x02: "speed", 0x05: "colour"}
+    SCAN_TIMEOUT = 10.0
+    RECONNECT_SCAN = 6.0
+    RETRY_DELAYS = (2.0, 4.0, 8.0, 15.0, 20.0)  # after 1, 2, 3... failed reconnect rounds
 
     def __init__(self, devices: list[Device], verbose: bool = False) -> None:
         self.devices, self.verbose = devices, verbose
         self.clients: dict[Device, BleakClient] = {}
         self.muted: set[str] = set()  # strip names temporarily left out (the UI's per-strip switches)
         self.delivered: dict[str, int] = {}  # stream frames each strip received (the UI shows the rate)
+        self.settings: collections.OrderedDict = collections.OrderedDict()  # command byte -> last frame
+        self.listener = None  # called with no arguments whenever strips connect or drop (the UI redraws)
+        self.searching = False  # a scan for missing strips is running
+        self._keeper: asyncio.Task | None = None
+        self._link_requests: dict = {}  # Windows: faster-connection requests, kept alive per strip
+        self._lost = asyncio.Event()
+        self._lock = asyncio.Lock()
+        self._closing = False
 
     @property
     def live(self) -> list[Device]:
@@ -700,32 +722,133 @@ class Group:
     def _warn(d: Device, msg: str) -> None:
         log(f"lightctl: {d.name}: {msg}")
 
+    def _changed(self) -> None:
+        if self.listener is not None:
+            with contextlib.suppress(Exception):
+                self.listener()
+
     async def __aenter__(self) -> "Group":
-        await self._find_and_connect(self.devices)
+        self.clients.update(await self._find_and_connect(self.devices))
         if not self.clients:
             raise SystemExit("lightctl: could not reach any strip.\n"
                              "Hint: close the phone app (each strip accepts only one connection).")
         await asyncio.sleep(0.3)  # let the controllers settle after connecting
         return self
 
-    async def connect_missing(self) -> list[Device]:
-        """Try again for strips that are not connected (switched on later, back in range...)."""
-        missing = [d for d in self.devices if d not in self.clients]
-        if missing:
-            await self._find_and_connect(missing)
-            await asyncio.sleep(0.3)
-        return [d for d in missing if d in self.clients]
+    async def __aexit__(self, *exc) -> None:
+        await self.stop_keeping()
+        await asyncio.gather(*(c.disconnect() for c in self.clients.values()), return_exceptions=True)
+
+    # ---------- staying connected ----------
+
+    async def connect_missing(self, scan_timeout: float | None = None, quiet: bool = False) -> list[Device]:
+        """Try again for strips that are not connected (switched on later, back in range...); a strip
+        that connects gets the group's last settings. Returns the strips that connected."""
+        async with self._lock:
+            self.prune()
+            missing = [d for d in self.devices if d not in self.clients]
+            if not missing:
+                return []
+            self.searching = True
+            self._changed()
+            found: dict = {}
+            try:
+                found = await self._find_and_connect(missing, scan_timeout, quiet)
+                if found:
+                    await asyncio.sleep(0.3)  # let the controllers settle
+                    await self._replay(found)  # before streams reach them: their next frame must win
+            finally:
+                self.searching = False
+            self.clients.update(found)
+            self._changed()
+            return [d for d in missing if d in found]
+
+    def keep_connected(self) -> None:
+        """From now on, reconnect strips that drop out or are missing, in the background."""
+        if not self._closing and (self._keeper is None or self._keeper.done()):
+            self._keeper = asyncio.create_task(self._keep())
+
+    async def stop_keeping(self) -> None:
+        self._closing = True
+        if self._keeper is not None:
+            self._keeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._keeper
+
+    async def _keep(self) -> None:
+        failed = 0  # reconnect rounds in a row that left a strip missing
+        told: set[str] = set()  # strips already reported as still missing
+        while not self._closing:
+            self.prune()
+            missing = [d for d in self.devices if d not in self.clients]
+            if not missing:
+                failed = 0
+                told.clear()
+                self._lost.clear()
+                with contextlib.suppress(asyncio.TimeoutError):  # a drop wakes us at once
+                    await asyncio.wait_for(self._lost.wait(), timeout=3)
+                continue
+            if failed:
+                await asyncio.sleep(self.RETRY_DELAYS[min(failed, len(self.RETRY_DELAYS)) - 1])
+            try:
+                new = await self.connect_missing(self.RECONNECT_SCAN, quiet=True)
+            except Exception as e:  # noqa: BLE001 - keep trying whatever happens
+                if self.verbose:
+                    log(f"lightctl: reconnect attempt failed: {e}")
+                new = []
+            if new:
+                log(f"reconnected: {', '.join(d.name for d in new)}")
+                told -= {d.name for d in new}
+            still = [d for d in self.devices if d not in self.clients]
+            failed = failed + 1 if still else 0
+            for d in still:
+                if d.name not in told:
+                    told.add(d.name)
+                    self._warn(d, "not reachable yet - still trying in the background")
 
     def prune(self) -> list[Device]:
         """Forget strips whose connection has gone (e.g. switched off); returns them."""
-        gone = [d for d, c in self.clients.items() if not c.is_connected]
+        gone = [d for d, c in list(self.clients.items()) if not c.is_connected]
         for d in gone:
-            self.clients.pop(d, None)
+            self._drop(d, self.clients[d], "connection lost")
         return gone
 
-    SCAN_TIMEOUT = 10.0
+    def _drop(self, d: Device, client, why: str) -> None:
+        """A strip's connection is gone: forget it, say so, and wake the keeper."""
+        if self.clients.get(d) is not client:
+            return  # already handled (or an old connection)
+        del self.clients[d]
+        if self._closing:
+            return
+        self._warn(d, why + (" - reconnecting" if self._keeper is not None else ""))
+        self._lost.set()
+        self._changed()
 
-    async def _find_and_connect(self, devices: list[Device]) -> None:
+    def _remember(self, pkt) -> None:
+        frame = pkt(self.devices[0]) if callable(pkt) else pkt
+        if len(frame) > 2 and frame[2] in self.REPLAYED:
+            self.settings[frame[2]] = pkt
+            self.settings.move_to_end(frame[2])
+
+    async def _replay(self, found: dict) -> None:
+        """Bring strips that just (re)connected up to the group's last settings. A strip whose
+        connection fails meanwhile is taken out of `found`."""
+        for d, c in list(found.items()):
+            if d.name in self.muted:
+                continue
+            for pkt in list(self.settings.values()):
+                try:
+                    await c.write_gatt_char(WRITE_CHAR, pkt(d) if callable(pkt) else pkt, response=True)
+                except Exception as e:  # noqa: BLE001
+                    self._warn(d, f"dropped: {e}")
+                    del found[d]
+                    break
+
+    # ---------- finding and connecting ----------
+
+    async def _find_and_connect(self, devices: list[Device], scan_timeout: float | None = None,
+                                quiet: bool = False) -> dict:
+        """Scan once for `devices` and connect to those found; returns {device: client}."""
         want = {d.addr for d in devices}
         found: dict[str, object] = {}
         heard: set[str] = set()  # every Bluetooth LE device the scan heard, strip or not
@@ -741,45 +864,70 @@ class Group:
 
         async with BleakScanner(detection_callback=seen):  # one scan finds every strip
             try:
-                await asyncio.wait_for(all_found.wait(), timeout=self.SCAN_TIMEOUT)
+                await asyncio.wait_for(all_found.wait(), timeout=scan_timeout or self.SCAN_TIMEOUT)
             except asyncio.TimeoutError:
                 pass
         for d in devices:
-            if d.addr not in found:
+            if d.addr not in found and not quiet:
                 self._warn(d, "not found (" + ("switched off, out of range, or connected to the phone app "
                                                "or another computer?" if heard else NO_LE_DEVICES) + ")")
-        await asyncio.gather(*(self._connect(d, found[d.addr]) for d in devices if d.addr in found))
+        clients = await asyncio.gather(*(self._connect(d, found[d.addr], quiet=quiet)
+                                         for d in devices if d.addr in found))
+        return {d: c for d, c in zip([d for d in devices if d.addr in found], clients) if c is not None}
 
-    async def _connect(self, d: Device, ble_device, retries: int = 3) -> None:
+    async def _connect(self, d: Device, ble_device, retries: int = 3, quiet: bool = False):
         last: Exception | None = None
         for attempt in range(retries):
-            client = BleakClient(ble_device, timeout=15)
+            client = BleakClient(ble_device, timeout=15,
+                                 disconnected_callback=lambda c, d=d: self._drop(d, c, "connection lost"))
             try:
                 await client.connect()
-                self.clients[d] = client
-                return
+                if IS_WINDOWS:
+                    self._fast_link(d, client)
+                return client
             except Exception as e:  # noqa: BLE001 - bleak raises a mix of types
                 last = e
                 if self.verbose:
                     self._warn(d, f"connect attempt {attempt + 1} failed: {e}")
                 if attempt + 1 < retries:
                     await asyncio.sleep(0.5 + attempt)
-        self._warn(d, f"could not connect: {last}")
+        if not quiet:
+            self._warn(d, f"could not connect: {last}")
+        return None
 
-    async def __aexit__(self, *exc) -> None:
-        await asyncio.gather(*(c.disconnect() for c in self.clients.values()), return_exceptions=True)
+    def _fast_link(self, d: Device, client) -> None:
+        """Windows 11: ask for the shortest connection interval (the ThroughputOptimized preset). The
+        link carries about one frame per connection event, so if the strip agrees, frames get through
+        many times faster and sooner. The request lasts while its object is kept; skipped where the
+        Windows version or bleak doesn't offer it."""
+        try:
+            from winrt.windows.devices.bluetooth import BluetoothLEPreferredConnectionParameters as P
+            dev = client._backend._requester
+            self._link_requests[d] = dev.request_preferred_connection_parameters(P.throughput_optimized)
+            if self.verbose:
+                def changed(device, _args, d=d) -> None:
+                    with contextlib.suppress(Exception):
+                        p = device.get_connection_parameters()
+                        log(f"{d.name}: connection interval now {p.connection_interval * 1.25:.1f} ms")
+                dev.add_connection_parameters_changed(changed)
+                p = dev.get_connection_parameters()
+                log(f"{d.name}: connection interval {p.connection_interval * 1.25:.1f} ms; asked for the fastest")
+        except Exception as e:  # noqa: BLE001 - older Windows / bleak: keep the default interval
+            if self.verbose:
+                log(f"{d.name}: can't ask for a faster connection ({e})")
 
     async def write(self, pkt, ack: bool = True) -> None:
         """pkt: the same bytes for every strip, or a function Device -> bytes (colours)."""
+        self._remember(pkt)
+
         async def one(d: Device, c: BleakClient) -> None:
             try:
                 await c.write_gatt_char(WRITE_CHAR, pkt(d) if callable(pkt) else pkt, response=ack)
             except Exception as e:  # noqa: BLE001
-                self.clients.pop(d, None)
-                self._warn(d, f"dropped: {e}")
+                self._drop(d, c, f"dropped: {e}")
 
         await asyncio.gather(*(one(d, c) for d, c in list(self.clients.items()) if d.name not in self.muted))
-        if not self.clients:
+        if not self.clients and self._keeper is None:
             raise SystemExit("lightctl: lost the connection to every strip")
 
 
@@ -888,9 +1036,7 @@ class LiveFeed:
             try:
                 await c.write_gatt_char(WRITE_CHAR, pkt(d) if callable(pkt) else pkt, response=ack)
             except Exception as e:  # noqa: BLE001 - bleak raises a mix of types
-                if self.g.clients.get(d) is c:
-                    self.g.clients.pop(d, None)
-                    Group._warn(d, f"dropped: {e}")
+                self.g._drop(d, c, f"dropped: {e}")
                 return
             if ack:
                 r = time.monotonic() - last_send
@@ -1273,7 +1419,7 @@ async def music_effects(devices: list[Device], source: str, fps: float, effects:
     every = None if switch in (None, "beat") else float(switch)
     norm = LevelNorm(fps)
     try:
-        async with AudioInput(source, fps) as audio, _connected(devices, verbose) as g:
+        async with AudioInput(source, fps) as audio, _connected(devices, verbose, keep=True) as g:
             async def start(i: int) -> None:
                 name, mid = resolve_effect(effects[i % len(effects)])
                 log(f"effect: {name} (0x{mid:02x})")
@@ -1317,7 +1463,7 @@ async def music(devices: list[Device], source: str, react: str | None, fps: floa
     react = react or "music"
     idx, frames = 0, 0
     try:
-        async with AudioInput(source, fps) as audio, _connected(devices, verbose) as g:
+        async with AudioInput(source, fps) as audio, _connected(devices, verbose, keep=True) as g:
             # microphones never hear true silence: follow the room instead of a fixed level
             gate = AutoGate(fps) if react == "music" and audio.kind == "mic" and threshold is None else None
             limit = 40.0 if threshold is None else threshold
@@ -1619,11 +1765,11 @@ async def screen_sync(devices: list[Device], fps: float, smooth: float, region: 
     """Capture -> one colour per frame -> smooth fade at `fps` -> unacknowledged colour frames."""
     target: list[float] | None = None
     sampler = ScreenSampler(mode, region, saturation, floor, gain, led_gamma)
-    # capturing faster than this costs CPU (and laptop heat) without making the light smoother:
-    # the link delivers ~10-16 updates/s and the fade fills in between. Grabbing on Windows (mss + Pillow)
-    # costs more per frame than PipeWire on Linux, so it is capped a little lower there.
-    cap_fps = min(fps, 15 if IS_WINDOWS else 20)
-    async with open_screen_capture(cap_fps, verbose, capture) as cap, _connected(devices, verbose) as g:
+    # The screen is grabbed at least 20 times a second whatever the update rate: a slower grab only
+    # adds delay (a scene change waits for the next grab). Linux stays at 20 (PipeWire, laptop heat);
+    # Windows grabs up to 30 per second, and WinScreenCapture slows down if grabbing gets expensive.
+    cap_fps = min(max(fps, 20), 30 if IS_WINDOWS else 20)
+    async with open_screen_capture(cap_fps, verbose, capture) as cap, _connected(devices, verbose, keep=True) as g:
         await g.write(cmd_power(True))
         await g.write(cmd_brightness(100, 0x01))
         log(f"screen sync on {g.names()}: {SAMPLE_MODES[mode]}, up to {fps:g} updates/s, fade {smooth:g}s")
@@ -1725,7 +1871,7 @@ async def animate(devices: list[Device], name: str, duration: float, period: flo
     period = period or default_period
     base = color or default_color or (255, 255, 255)
     first = _scale(base, 0.0) if name == "breathe" else base
-    async with _connected(devices, verbose) as g:
+    async with _connected(devices, verbose, keep=True) as g:
         await g.write(cmd_power(True))
         await g.write(lambda d: cmd_color(*first, order=d.order))
         await g.write(cmd_brightness(100, 0x01))  # also drops out of any built-in effect
@@ -1846,8 +1992,9 @@ def main() -> None:
                     help="seconds to run --animate / --music / --screen / --tour (default: until Ctrl-C)")
     a_.add_argument("--period", type=float, help="seconds per animation cycle")
     a_.add_argument("--fps", type=float,
-                    help="target updates per second (default: 20 for --animate, 12 for --screen, 10 for --music "
-                         "like the app). Streams never go faster than the Bluetooth link delivers (~13/s here)")
+                    help="target updates per second (default: 20 for --animate, 30 for --screen, which grabs the "
+                         "screen 20-30 times a second, and 10 for --music like the app). Streams never go faster "
+                         "than the Bluetooth link delivers (~10/s per strip)")
     a_.add_argument("--fast", action="store_true",
                     help="--animate: pace writes by the link instead of acknowledging each (more updates/s)")
 
@@ -1962,7 +2109,7 @@ def main() -> None:
     if a.screen:
         if a.smooth < 0 or a.saturation < 0 or a.gain <= 0 or a.led_gamma <= 0:
             p.error("--smooth/--saturation must not be negative, --gain/--led-gamma must be positive")
-        run(screen_sync(devices, a.fps or 12, a.smooth, a.region, a.saturation, a.floor,
+        run(screen_sync(devices, a.fps or 30, a.smooth, a.region, a.saturation, a.floor,
                         a.duration, a.verbose, a.gain, a.sample, a.led_gamma, a.capture))
         return
     if a.music and a.effect:

@@ -140,6 +140,24 @@ class WindowsBackends(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(frame), L.SCREEN_W * L.SCREEN_H * 3)
         self.assertEqual(frame[:3], bytes([255, 0, 0]))
 
+    def test_fast_shrink_matches_a_full_box_filter(self):
+        # 2560x1440 with a checkerboard, a sharp blob and a gradient: the in-place RGBX read
+        # must give the same 48x27 colours as the old BGRX -> RGB conversion + box filter
+        from PIL import Image
+        h, w = 1440, 2560
+        y, x = np.mgrid[0:h, 0:w]
+        bgrx = np.zeros((h, w, 4), np.uint8)
+        bgrx[..., 0] = (x * 255 // w)                                   # blue: left to right
+        bgrx[..., 1] = ((x // 37 + y // 23) % 2) * 255                  # green: fine checkerboard
+        bgrx[..., 2] = np.where((x - 900) ** 2 + (y - 500) ** 2 < 300 ** 2, 255, 40)  # red: a blob
+        shot = types.SimpleNamespace(size=(w, h), raw=bytearray(bgrx.tobytes()))
+        cap = W.WinScreenCapture(30, False, "monitor", L.SCREEN_W, L.SCREEN_H)
+        fast = np.frombuffer(cap.shrink(shot), np.uint8).astype(int)
+        ref = Image.frombytes("RGB", (w, h), bytes(shot.raw), "raw", "BGRX").resize(
+            (L.SCREEN_W, L.SCREEN_H), Image.Resampling.BOX)
+        diff = np.abs(fast - np.frombuffer(ref.tobytes(), np.uint8).astype(int))
+        self.assertLessEqual(diff.max(), 1)  # same averages (at most rounding)
+
     async def test_second_monitor(self):
         self.assertEqual((await self._frame("monitor:2"))[:3], bytes([0, 0, 255]))
 

@@ -308,32 +308,51 @@ class FakeScanner:
 
 
 class FakeBleakClient(FakeClient):
-    def __init__(self, device, timeout):
+    def __init__(self, device, timeout, disconnected_callback=None):
         super().__init__()
-        self.device, self.is_connected = device, False
+        self.device, self.is_connected, self.on_drop = device, False, disconnected_callback
 
     async def connect(self):
         self.is_connected = True
+
+    async def disconnect(self):
+        self.is_connected = False
+
+    def drop(self):  # the strip goes away (switched off, out of range)
+        self.is_connected = False
+        if self.on_drop:
+            self.on_drop(self)
 
 
 class FindingStrips(unittest.IsolatedAsyncioTestCase):
     MON = L.Device("monitor", "BE:69:32:13:B6:00", "rgb")
     ROOM = L.Device("room", "BE:69:04:14:32:04", "rgb")
+    BOTH = [(MON.addr, "MELK-OA10 22"), (ROOM.addr, "MELK-OA10 75")]
 
     def setUp(self):
-        self.saved = (L.BleakScanner, L.BleakClient, L.log, L.Group.SCAN_TIMEOUT)
-        L.BleakScanner, L.BleakClient, L.Group.SCAN_TIMEOUT = FakeScanner, FakeBleakClient, 0.2
+        G = L.Group
+        self.saved = (L.BleakScanner, L.BleakClient, L.log, G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS)
+        L.BleakScanner, L.BleakClient = FakeScanner, FakeBleakClient
+        G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS = 0.2, 0.1, (0.05,)
         self.warnings: list[str] = []
         L.log = lambda msg, err=True: self.warnings.append(msg)
 
     def tearDown(self):
-        L.BleakScanner, L.BleakClient, L.log, L.Group.SCAN_TIMEOUT = self.saved
+        G = L.Group
+        L.BleakScanner, L.BleakClient, L.log, G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS = self.saved
 
     async def connect(self, heard: list) -> L.Group:
         FakeScanner.heard = heard
         g = L.Group([self.MON, self.ROOM])
-        await g._find_and_connect(g.devices)
+        g.clients.update(await g._find_and_connect(g.devices))
         return g
+
+    async def until(self, cond, seconds=3.0):
+        for _ in range(int(seconds / 0.02)):
+            if cond():
+                return
+            await asyncio.sleep(0.02)
+        self.fail("timed out")
 
     async def test_strips_the_scan_heard_get_connected(self):
         g = await self.connect([(self.MON.addr, "MELK-OA10 22"), ("11:22:33:44:55:66", "phone")])
@@ -350,6 +369,51 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
         for w in self.warnings:
             self.assertIn("no Bluetooth LE device was heard at all", w)
             self.assertIn("'Bluetooth adapters'", w)
+
+    async def test_a_dropped_strip_reconnects_with_the_last_settings(self):
+        g = await self.connect(self.BOTH)
+        g.keep_connected()
+        await g.write(L.cmd_power(True))
+        await g.write(L.cmd_mode(0xC1))
+        await g.write(L.cmd_brightness(80, 0x01))
+        await g.write(lambda d: L.cmd_color(255, 0, 0, order=d.order))  # the colour replaces the effect
+        await g.write(L.cmd_timer_query(L.TIMER_ON))                     # never replayed
+        old = g.clients[self.ROOM]
+        old.drop()
+        self.assertNotIn(self.ROOM, g.clients)
+        self.assertIn("lightctl: room: connection lost - reconnecting", self.warnings)
+        await self.until(lambda: self.ROOM in g.clients)  # published only after the replay
+        new = g.clients[self.ROOM]
+        self.assertIsNot(new, old)
+        self.assertEqual([w for w, _ in new.writes],
+                         [L.cmd_power(True), L.cmd_mode(0xC1), L.cmd_brightness(80, 0x01), L.cmd_color(255, 0, 0)])
+        self.assertIn("reconnected: room", self.warnings)
+        self.assertEqual(len(g.clients[self.MON].writes), 5)  # the other strip carried on untouched
+        await g.stop_keeping()
+
+    async def test_a_strip_switched_on_later_joins_in(self):
+        g = await self.connect([self.BOTH[0]])  # the room strip is off at the start
+        g.keep_connected()
+        await g.write(L.cmd_mode(0xC1))
+        await asyncio.sleep(0.3)
+        FakeScanner.heard = self.BOTH  # switched on
+        await self.until(lambda: self.ROOM in g.clients)
+        self.assertEqual([w for w, _ in g.clients[self.ROOM].writes], [L.cmd_mode(0xC1)])
+        self.assertEqual(sum("room: not reachable yet" in w for w in self.warnings), 1)  # said once, not per try
+        await g.stop_keeping()
+
+    async def test_losing_every_strip_is_not_fatal_while_reconnecting(self):
+        g = await self.connect(self.BOTH)
+        g.keep_connected()
+        FakeScanner.heard = []
+        for c in list(g.clients.values()):
+            c.drop()
+        await g.write(L.cmd_power(False))  # no SystemExit: remembered for when they come back
+        FakeScanner.heard = self.BOTH
+        await self.until(lambda: len(g.clients) == 2)
+        for c in g.clients.values():
+            self.assertEqual([w for w, _ in c.writes], [L.cmd_power(False)])
+        await g.stop_keeping()
 
 
 class Devices(unittest.TestCase):
