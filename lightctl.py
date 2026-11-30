@@ -926,26 +926,35 @@ class Group:
             self._warn(d, f"could not connect: {last}")
         return None
 
+    # Windows 11 can ask a strip for other connection parameters (LIGHTCTL_LINK=balanced / power /
+    # throughput). Off by default: every preset turns off the peripheral latency the strips ask for,
+    # and then (seen with throughput: 15 ms, latency 0) a strip acknowledges every write but only
+    # acts on the commands when the connection ends. Kept for testing other strips and presets.
+    LINK_PRESET = os.environ.get("LIGHTCTL_LINK", "").strip().lower() or None
+
     def _fast_link(self, d: Device, client) -> None:
-        """Windows 11: ask for the shortest connection interval (the ThroughputOptimized preset). The
-        link carries about one frame per connection event, so if the strip agrees, frames get through
-        many times faster and sooner. The request lasts while its object is kept; skipped where the
-        Windows version or bleak doesn't offer it."""
+        """Windows 11: log the strip's connection parameters (-v) and, if LIGHTCTL_LINK names a preset,
+        ask for it. The request lasts while its object is kept."""
         try:
-            from winrt.windows.devices.bluetooth import BluetoothLEPreferredConnectionParameters as P
             dev = client._backend._requester
-            self._link_requests[d] = dev.request_preferred_connection_parameters(P.throughput_optimized)
             if self.verbose:
                 def changed(device, _args, d=d) -> None:
                     with contextlib.suppress(Exception):
                         p = device.get_connection_parameters()
-                        log(f"{d.name}: connection interval now {p.connection_interval * 1.25:.1f} ms")
+                        log(f"{d.name}: connection now {p.connection_interval * 1.25:.1f} ms, "
+                            f"peripheral latency {p.connection_latency}")
                 dev.add_connection_parameters_changed(changed)
                 p = dev.get_connection_parameters()
-                log(f"{d.name}: connection interval {p.connection_interval * 1.25:.1f} ms; asked for the fastest")
-        except Exception as e:  # noqa: BLE001 - older Windows / bleak: keep the default interval
+                log(f"{d.name}: connection {p.connection_interval * 1.25:.1f} ms, peripheral latency "
+                    f"{p.connection_latency}" + (f"; asking for {self.LINK_PRESET}" if self.LINK_PRESET else ""))
+            if self.LINK_PRESET:
+                from winrt.windows.devices.bluetooth import BluetoothLEPreferredConnectionParameters as P
+                preset = {"balanced": P.balanced, "power": P.power_optimized,
+                          "throughput": P.throughput_optimized}[self.LINK_PRESET]
+                self._link_requests[d] = dev.request_preferred_connection_parameters(preset)
+        except Exception as e:  # noqa: BLE001 - older Windows / bleak / unknown preset: leave the link alone
             if self.verbose:
-                log(f"{d.name}: can't ask for a faster connection ({e})")
+                log(f"{d.name}: can't read or change the connection parameters ({e})")
 
     async def write(self, pkt, ack: bool = True) -> None:
         """pkt: the same bytes for every strip, or a function Device -> bytes (colours)."""
