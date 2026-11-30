@@ -699,6 +699,7 @@ class Group:
     RECONNECT_SCAN = 10.0 if IS_WINDOWS else 6.0
     DIRECT_TIMEOUT = 8.0  # Windows: connecting straight to a known strip
     RETRY_DELAYS = (2.0, 4.0, 8.0, 15.0, 20.0)  # after 1, 2, 3... failed reconnect rounds
+    SETTLE = 1.0  # before the first reconnect try
 
     def __init__(self, devices: list[Device], verbose: bool = False) -> None:
         self.devices, self.verbose = devices, verbose
@@ -758,7 +759,7 @@ class Group:
 
             async def ready(found: dict) -> None:  # each strip joins as soon as it is connected
                 await asyncio.sleep(0.3)  # let the controllers settle
-                await self._replay(found)  # before streams reach them: their next frame must win
+                await self._replay(found, quiet)  # before streams reach them: their next frame must win
                 self.clients.update(found)
                 new.extend(found)
                 self._changed()
@@ -795,8 +796,8 @@ class Group:
                 with contextlib.suppress(asyncio.TimeoutError):  # a drop wakes us at once
                     await asyncio.wait_for(self._lost.wait(), timeout=3)
                 continue
-            if failed:
-                await asyncio.sleep(self.RETRY_DELAYS[min(failed, len(self.RETRY_DELAYS)) - 1])
+            # first try a moment after a drop (the old connection is still being torn down), then back off
+            await asyncio.sleep(self.RETRY_DELAYS[min(failed, len(self.RETRY_DELAYS)) - 1] if failed else self.SETTLE)
             try:
                 new = await self.connect_missing(self.RECONNECT_SCAN, quiet=True)
             except Exception as e:  # noqa: BLE001 - keep trying whatever happens
@@ -837,9 +838,9 @@ class Group:
             self.settings[frame[2]] = pkt
             self.settings.move_to_end(frame[2])
 
-    async def _replay(self, found: dict) -> None:
-        """Bring strips that just (re)connected up to the group's last settings. A strip whose
-        connection fails meanwhile is taken out of `found`."""
+    async def _replay(self, found: dict, quiet: bool = False) -> None:
+        """Bring strips that just (re)connected up to the group's last settings. A connection that
+        fails meanwhile is closed and taken out of `found` (the next try starts afresh)."""
         for d, c in list(found.items()):
             if d.name in self.muted:
                 continue
@@ -847,8 +848,11 @@ class Group:
                 try:
                     await c.write_gatt_char(WRITE_CHAR, pkt(d) if callable(pkt) else pkt, response=True)
                 except Exception as e:  # noqa: BLE001
-                    self._warn(d, f"dropped: {e}")
+                    if not quiet or self.verbose:
+                        self._warn(d, f"connected, but not usable yet: {e}")
                     del found[d]
+                    with contextlib.suppress(Exception):
+                        await c.disconnect()
                     break
 
     # ---------- finding and connecting ----------

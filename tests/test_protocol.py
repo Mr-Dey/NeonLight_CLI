@@ -340,9 +340,9 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         G = L.Group
         self.saved = (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS,
-                      G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS)
+                      G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE)
         L.BleakScanner, L.BleakClient, L.IS_WINDOWS = FakeScanner, FakeBleakClient, False
-        G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS = 0.2, 0.1, (0.05,)
+        G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE = 0.2, 0.1, (0.05,), 0.05
         FakeBleakClient.known, FakeBleakClient.made = set(), []
         self.warnings: list[str] = []
         L.log = lambda msg, err=True: self.warnings.append(msg)
@@ -350,7 +350,7 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         G = L.Group
         (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS,
-         G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS) = self.saved
+         G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE) = self.saved
 
     async def connect(self, heard: list) -> L.Group:
         FakeScanner.heard = heard
