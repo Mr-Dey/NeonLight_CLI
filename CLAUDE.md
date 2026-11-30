@@ -31,13 +31,18 @@ protocol). This file is for the next Claude session.
   - **Screen-mode delay and drops (2026-11-30).** The user reported lights lagging the screen,
     frequent disconnects and no automatic reconnect. Fixes, on branch `screen-delay-reconnect`:
     - the screen is grabbed 20-30 times a second, faster and cheaper;
-    - on Windows 11 each strip is asked for ThroughputOptimized parameters: 15 ms interval, no
-      peripheral latency. The round trip went from about 200 ms to 25-60 ms and a 30/s stream
-      arrives whole. Before, the strip had been answering only every ~200 ms;
-    - the Group's keeper reconnects strips in about 1.5 s and replays their settings.
+    - the Group's keeper reconnects strips in about 1.5 s and replays their settings;
+    - Windows connects straight from the address first.
 
-    All of this was verified from SSH on the monitor strip. Screen sync in the user's desktop
-    session is still to be confirmed by the user.
+    The user confirmed it works. Merged to main.
+  - **Don't change the connection parameters.** The ThroughputOptimized preset (15 ms, peripheral
+    latency 0) cut the acked round trip from ~200 ms to 25-60 ms. But the strip then only *acted*
+    on commands when the connection ended: the user saw the light stand still until they
+    switched Bluetooth off, then jump to their last setting. Every Windows preset sets latency to
+    0, so the request is opt-in (`LIGHTCTL_LINK`).
+    - **Lesson:** a fast write or ack proves nothing. Have the user confirm the light changed.
+    - Whether `balanced` (30-60 ms, latency 0) works is unknown. The user has
+      `$HOME\linktest.py` on the PC, which asks them step by step.
   - Both strips are saved on the PC with `--order rgb`.
 - Testing over SSH runs in session 0. With the new adapter, Bluetooth scanning and connecting
   work there. Screen capture doesn't (that is the session 0 desktop), so ask the user to test
@@ -150,8 +155,9 @@ Console and launcher:
   unacknowledged ones were dropped on Linux.
 - **Link speed.** The link carries about one write per connection event, and the strips ask for
   peripheral latency, so they listen only now and then. On Linux that means about 9-10 frames/s
-  per strip, with an acked round trip of about 120-250 ms. On Windows 11 the ThroughputOptimized
-  request (no peripheral latency, 15 ms) gives about 30-40 frames/s with a round trip of 25-60 ms.
+  per strip, with an acked round trip of about 120-250 ms. Taking the peripheral latency away
+  (Windows presets) speeds the link up, but then the strip stops acting on commands until the
+  connection ends. See the handoff notes above.
 - **The decompiled app.** It is not in the repo; never commit the APK or its decompile. To look
   again, pull the APK from the user's phone with adb and run jadx (ask first). The key places are:
   - `com.easylink.colorful.service.BluetoothLEService` (frames);
@@ -173,7 +179,8 @@ Console and launcher:
     - `keep_connected()` (UI and long-running modes) starts a keeper. The keeper hears drops
       through bleak's disconnected callback and reconnects with backoff. A strip that comes back
       gets the replayed settings before it rejoins the live list.
-    - `_fast_link` asks Windows 11 for ThroughputOptimized connection parameters.
+    - `_fast_link` logs each strip's interval and latency (`-v`) on Windows. It asks for a preset
+      only if `LIGHTCTL_LINK` is set.
     - `delivered` counts stream frames per strip, and the UI shows that rate.
   - **`LiveFeed`** (lightctl.py:778) carries every stream: screen sync, music and animations.
     - Each strip has its own sender, which always takes the newest frame.
@@ -241,10 +248,9 @@ Console and launcher:
 2. **Linux.** The user still has to confirm that the strips now change together in screen sync
    (LiveFeed, 9c167be).
 3. **30-60 fps.**
-   - **Windows 11: done.** The ThroughputOptimized request gets about 30-40 frames/s per strip
-     (`Group._fast_link`).
-   - **Linux: still about 10/s.** The strips ask for peripheral latency, and BlueZ only lets
-     root change connection parameters. `tools/linkspeed.py` (sudo) asks for a 7.5-15 ms
-     interval, but should also ask for latency 0.
+   - **Still about 10/s on both systems.** The strips ask for peripheral latency, and without
+     it they stop acting on commands (tried with ThroughputOptimized on Windows).
+   - **Next step:** a shorter interval that keeps some latency. Windows presets can't do that;
+     Linux could, with root (`tools/linkspeed.py`).
 4. **Controller microphone.** The controller's own microphone mode never reacted to sound on this
    unit. Nobody has checked whether it works with the phone app.

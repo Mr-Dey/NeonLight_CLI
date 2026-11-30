@@ -9,6 +9,10 @@
 4. watches whether the strip accepts it or asks to go back, and measures again.
 
 Nothing is stored: the faster interval only lasts for this connection.
+
+Caution: this asks for peripheral latency 0. On Windows that made a strip acknowledge every write
+but only act on the commands when the connection ended (2026-11-30), so watch the light, not
+just the numbers, and try keeping some latency (the 4th field of `update`).
 """
 import asyncio
 import os

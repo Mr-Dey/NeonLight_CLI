@@ -16,8 +16,7 @@ Developed on Garuda Linux (KDE Wayland, PipeWire) with Python 3.14 and
 [bleak](https://github.com/hbldh/bleak). The Windows back-ends are covered by tests with
 stand-ins for the Windows libraries. On a real Windows 11 PC the tests pass, audio capture
 works, and the strips are found, set and streamed to, once the PC has a Bluetooth adapter that
-can scan for LE devices (see [Bluetooth adapters](#bluetooth-adapters)). Windows 11 even gets
-about 30 updates/s per strip, against about 10 on Linux (see "Protocol").
+can scan for LE devices (see [Bluetooth adapters](#bluetooth-adapters)).
 
 ## Features
 
@@ -354,11 +353,13 @@ Linux an acknowledged write takes 120-250 ms and only **about 10 writes/s** get 
 with the radio environment). Unacknowledged writes queue up instantly, so sending faster than
 that makes a strip lag further and further behind.
 
-**Windows 11** asks each strip for the ThroughputOptimized connection parameters right after
-connecting: a 15 ms interval with no peripheral latency. The strips accept them, so a round
-trip takes 25-60 ms and **about 30-40 writes/s** get through: a 30 per second stream arrives
-whole, with much less delay. (`-v` logs each strip's interval. BlueZ on Linux only lets root
-change it: `tools/linkspeed.py`.)
+**Don't take the peripheral latency away.** Windows 11 can ask a strip for other connection
+parameters, and every Windows preset sets the latency to 0. With the ThroughputOptimized preset
+(15 ms, latency 0) a strip acknowledged writes within 25-60 ms, about 30-40 a second. But its
+controller then only acted on the commands when the connection ended, so the light stood
+still. So lightctl leaves the strips' own parameters alone. `LIGHTCTL_LINK=balanced`, `power` or
+`throughput` asks for a preset anyway (Windows), for testing other strips, and `-v` logs each
+strip's interval and peripheral latency.
 
 On Windows, lightctl also connects straight to a strip that Windows has heard before. Windows
 then listens for that one strip much harder than a general scan does: 0-2 s instead of the
@@ -372,7 +373,7 @@ unacknowledged writes in between (at 80 % of what that link carries). The round 
 show how late each strip displays a frame: a strip whose link answers faster gets a
 correspondingly older frame, so all strips change colour at the same moment.
 Measured on the two test strips from Linux: 9-10 updates/s each, aligned to within ~15 ms on
-average. From Windows 11 with the faster connection: 29 of 30 frames/s, round trip 25-60 ms.
+average.
 `tools/linkspeed.py` (run with sudo) shows the negotiated interval and tries a faster one.
 
 | Action          | Frame                                   | Notes                                       |
