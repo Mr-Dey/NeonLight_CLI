@@ -2,10 +2,14 @@
 
 Each expected value is transcribed from com.easylink.colorful.service.BluetoothLEService
 (Java bytes are signed: -1 = ff, -17 = ef, -125 = 83, -126 = 82, -127 = 81).
-Run:  .venv/bin/python -m unittest -v
+Run:  .venv/bin/python -m unittest discover -s tests -v
 """
 import asyncio
 import datetime as dt
+import os
+import signal
+import sys
+import time
 import types
 import unittest
 
@@ -317,9 +321,10 @@ class FakeScanner:
 
 class FakeBleakClient(FakeClient):
     """Connects to scanned strips; to one given only by its address (details None, Windows) only if
-    Windows already knows it."""
+    Windows already knows it; never through a BlueZ link listed in `gone` (dropped just before)."""
     known: set = set()
     made: list = []
+    gone: list = []
 
     def __init__(self, device, timeout, disconnected_callback=None):
         super().__init__()
@@ -328,6 +333,8 @@ class FakeBleakClient(FakeClient):
 
     async def connect(self):
         if getattr(self.device, "details", "scan record") is None and self.device.address not in self.known:
+            raise RuntimeError(f"Device with address {self.device.address} was not found.")
+        if any(self.device is dev for dev in self.gone):
             raise RuntimeError(f"Device with address {self.device.address} was not found.")
         self.is_connected = True
 
@@ -347,18 +354,31 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         G = L.Group
-        self.saved = (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS,
+        self.saved = (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS, L.bluez_links, L.other_lightctl,
                       G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE, G.FIND_GRACE)
         L.BleakScanner, L.BleakClient, L.IS_WINDOWS = FakeScanner, FakeBleakClient, False
         G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE, G.FIND_GRACE = 0.2, 0.1, (0.05,), 0.05, 0.05
-        FakeBleakClient.known, FakeBleakClient.made = set(), []
+        FakeBleakClient.known, FakeBleakClient.made, FakeBleakClient.gone = set(), [], []
         self.warnings: list[str] = []
         L.log = lambda msg, err=True: self.warnings.append(msg)
+        # BlueZ (Linux): the strips it still has a link to, and another lightctl that is running
+        self.held: dict = {}
+        self.other: int | None = None
+
+        async def bluez_links(devices):
+            return {d: dev for d, dev in self.held.items() if d in devices}
+        L.bluez_links, L.other_lightctl = bluez_links, lambda: self.other
 
     def tearDown(self):
         G = L.Group
-        (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS,
+        (L.BleakScanner, L.BleakClient, L.log, L.IS_WINDOWS, L.bluez_links, L.other_lightctl,
          G.SCAN_TIMEOUT, G.RECONNECT_SCAN, G.RETRY_DELAYS, G.SETTLE, G.FIND_GRACE) = self.saved
+
+    def hold(self, d: L.Device) -> L.BLEDevice:
+        """BlueZ still has a link to this strip, e.g. from a lightctl that was killed."""
+        dev = L.BLEDevice(d.addr, d.name, {"path": "/org/bluez/hci0/dev_" + d.addr.replace(":", "_"), "props": {}})
+        self.held[d] = dev
+        return dev
 
     async def connect(self, heard: list) -> L.Group:
         FakeScanner.heard = heard
@@ -512,6 +532,145 @@ class FindingStrips(unittest.IsolatedAsyncioTestCase):
         for c in g.clients.values():
             self.assertEqual([w for w, _ in c.writes], [L.cmd_power(False)])
         await g.stop_keeping()
+
+    # ---- a link BlueZ still holds (Linux): e.g. from a lightctl whose terminal was closed ----
+
+    async def test_a_link_left_open_is_taken_over(self):
+        dev = self.hold(self.MON)  # so the monitor strip doesn't broadcast; the room strip is off
+        g = await self.connect([])
+        self.assertEqual(g.live, [self.MON])
+        self.assertIs(g.clients[self.MON].device, dev)  # through BlueZ's link: no scan record needed
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("room: not found (switched off, out of range", self.warnings[0])  # not the adapter
+
+    async def test_the_ui_gets_a_left_open_link_at_once(self):
+        self.hold(self.MON)
+        FakeScanner.heard = []
+        g = L.Group([self.MON, self.ROOM])
+        task = asyncio.create_task(g.connect_missing(scan_timeout=2.0))
+        await self.until(lambda: self.MON in g.clients, seconds=1.0)  # while the room strip is scanned for
+        self.assertFalse(task.done())
+        self.assertEqual(await task, [self.MON])
+
+    async def test_a_link_another_running_lightctl_holds_is_left_to_it(self):
+        self.hold(self.MON)
+        self.other = 4242
+        g = await self.connect([self.BOTH[1]])
+        self.assertEqual(g.live, [self.ROOM])
+        self.assertFalse(any(dev.address == self.MON.addr for dev in FakeBleakClient.made))
+        self.assertEqual(self.warnings, ["lightctl: monitor: in use by another lightctl that is running "
+                                         "(process 4242) - quit that one first"])
+
+    async def test_a_held_link_gone_meanwhile_falls_back_to_the_scan(self):
+        FakeBleakClient.gone = [self.hold(self.MON)]  # dropped just after BlueZ listed it...
+        g = await self.connect(self.BOTH)              # ...so the strip broadcasts again
+        self.assertEqual(g.live, [self.MON, self.ROOM])
+        self.assertEqual(g.clients[self.MON].device.name, "MELK-OA10 22")  # the scan record
+        self.assertEqual(self.warnings, [])
+
+    async def test_the_keeper_takes_over_a_link_left_open_meanwhile(self):
+        # e.g. a connect cancelled half-way ('r' pressed) left the link to BlueZ
+        g = await self.connect([self.BOTH[1]])  # the monitor strip is silent from the start
+        g.keep_connected()
+        await asyncio.sleep(0.2)
+        dev = self.hold(self.MON)
+        await self.until(lambda: self.MON in g.clients)
+        self.assertIs(g.clients[self.MON].device, dev)
+        await g.stop_keeping()
+
+    async def test_windows_does_not_ask_bluez(self):
+        L.IS_WINDOWS = True
+
+        async def no_bluez(devices):
+            raise AssertionError("BlueZ is Linux only")
+        L.bluez_links = no_bluez
+        FakeBleakClient.known = {self.ROOM.addr}
+        g = await self.connect([self.BOTH[0]])
+        self.assertEqual(g.live, [self.MON, self.ROOM])
+        self.assertIsNone(g.clients[self.ROOM].device.details)  # straight from the address, as before
+
+    # ---- closing the terminal / kill: the strips are disconnected, not left to BlueZ ----
+
+    async def connected_forever(self, clients: list):
+        async with L.Group([self.MON, self.ROOM]) as g:  # e.g. --screen, until Ctrl-C
+            clients.extend(g.clients.values())
+            await asyncio.Event().wait()
+
+    @unittest.skipUnless(L.STOP_SIGNALS, "no SIGHUP / SIGTERM on Windows")
+    async def test_sigterm_ends_a_command_the_way_ctrl_c_does(self):
+        FakeScanner.heard = self.BOTH
+        clients: list = []
+        task = asyncio.create_task(L.stoppable(self.connected_forever(clients)))
+        await self.until(lambda: len(clients) == 2)
+        os.kill(os.getpid(), signal.SIGTERM)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(any(c.is_connected for c in clients))
+
+    @unittest.skipUnless(L.STOP_SIGNALS, "no SIGHUP / SIGTERM on Windows")
+    async def test_a_second_signal_does_not_cut_the_disconnecting_short(self):
+        FakeScanner.heard = self.BOTH
+        clients: list = []
+        plain = FakeBleakClient.disconnect
+
+        async def slow(c):
+            await asyncio.sleep(0.2)
+            await plain(c)
+        FakeBleakClient.disconnect = slow
+        try:
+            task = asyncio.create_task(L.stoppable(self.connected_forever(clients)))
+            await self.until(lambda: len(clients) == 2)
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(0.05)  # disconnecting now
+            os.kill(os.getpid(), signal.SIGTERM)  # the shell passes a hangup on, too
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            FakeBleakClient.disconnect = plain
+        self.assertFalse(any(c.is_connected for c in clients))
+
+
+class HeldLinks(unittest.TestCase):
+    def test_bluez_objects_to_the_strips_it_has_a_link_to(self):
+        def v(x):
+            return types.SimpleNamespace(value=x)  # a D-Bus Variant
+        mon, room = L.Device("monitor", "BE:69:32:13:B6:00", "rgb"), L.Device("room", "BE:69:04:14:32:04", "rgb")
+        objects = {
+            "/org/bluez/hci0": {"org.bluez.Adapter1": {"Address": v("C0:3C:59:12:0A:FB")}},
+            "/org/bluez/hci0/dev_BE_69_32_13_B6_00": {"org.bluez.Device1": {
+                "Address": v("BE:69:32:13:B6:00"), "Alias": v("MELK-OA10   22"), "Connected": v(True),
+                "Adapter": v("/org/bluez/hci0")}},
+            "/org/bluez/hci0/dev_BE_69_04_14_32_04": {"org.bluez.Device1": {  # heard, but no link
+                "Address": v("BE:69:04:14:32:04"), "Connected": v(False)}},
+            "/org/bluez/hci0/dev_12_34_00_CB_25_A5": {"org.bluez.Device1": {  # a keyboard
+                "Address": v("12:34:00:CB:25:A5"), "Connected": v(True)}},
+        }
+        held = L.held_links_from(objects, [mon, room])
+        self.assertEqual(list(held), [mon])
+        self.assertEqual(held[mon].details["path"], "/org/bluez/hci0/dev_BE_69_32_13_B6_00")
+        self.assertEqual(held[mon].details["props"]["Adapter"], "/org/bluez/hci0")  # what bleak reads
+        self.assertEqual(held[mon].name, "MELK-OA10   22")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    def test_another_running_lightctl_is_noticed(self):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "lightctl.py")
+            with open(script, "w") as f:
+                f.write("import time\ntime.sleep(30)\n")
+            p = subprocess.Popen([sys.executable, script])
+            try:
+                for _ in range(100):
+                    if L.other_lightctl() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(L.other_lightctl())
+            finally:
+                p.kill()
+                p.wait()
+        self.assertNotEqual(L.other_lightctl(), p.pid)
+        self.assertNotEqual(L.other_lightctl(), os.getpid())  # this process (the tests) isn't one
 
 
 class Devices(unittest.TestCase):

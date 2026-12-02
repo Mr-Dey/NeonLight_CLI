@@ -208,7 +208,10 @@ class LightUI(App):
         # what we last sent, to skip writes that change nothing (reset on reconnect and by modes)
         self.sent: dict[str, object] = {}
         self.connecting = False
-        self._closed = False
+        # shutdown() has run. Not `_closed`: Textual's message pump uses that name, and setting it stops
+        # the app taking any message - even its own exit when quitting from outside a key press
+        self._strips_released = False
+        self._quitting: asyncio.Task | None = None  # quitting after SIGHUP / SIGTERM (held so it isn't lost)
         self.rates: dict[str, float] = {}  # updates per second each strip really gets while a mode runs
         self._rate_mark: tuple[float, dict] | None = None
 
@@ -432,7 +435,13 @@ class LightUI(App):
         self.refresh_status()
         self.set_interval(3, self.check_strips)
         self.group.listener = self.refresh_status  # strips dropping out / reconnecting in the background
+        L.on_stop_signal(self.stop_signal)
         self.connect()
+
+    def stop_signal(self) -> None:
+        """The terminal was closed (SIGHUP) or lightctl was killed (SIGTERM): quit the way q does, so
+        the strips are disconnected rather than left connected to this computer (see L.STOP_SIGNALS)."""
+        self._quitting = asyncio.ensure_future(self.action_quit())
 
     def log_line(self, msg: str, err: bool = True) -> None:
         with contextlib.suppress(Exception):
@@ -443,7 +452,7 @@ class LightUI(App):
         parts = []
         for d in self.devices:
             if d.name in self.group.muted:
-                parts.append(f"[dim]○ {d.name} (off)[/]")
+                parts.append(f"[dim]○ {d.name} (left out)[/]")
             elif d in self.group.clients:
                 parts.append(f"[green]●[/] {d.name}")
             else:
@@ -499,10 +508,17 @@ class LightUI(App):
         save_settings(self.s)
 
     def ready(self) -> bool:
-        if not self.group.clients:
+        """Is there a strip to send to? If not, say why: otherwise a press would change nothing, silently."""
+        if any(d.name not in self.group.muted for d in self.group.live):
+            return True
+        left_out = [d.name for d in self.group.live]
+        if left_out:
+            self.log_line(f"lightctl: nothing to send to - {', '.join(left_out)} "
+                          f"{'is' if len(left_out) == 1 else 'are'} left out (tab 7, Strips) and no other strip "
+                          "is connected yet")
+        else:
             self.log_line("lightctl: no strip connected yet - still searching in the background (r: search now)")
-            return False
-        return True
+        return False
 
     async def write(self, *pkts) -> None:
         for pkt in pkts:
@@ -623,9 +639,9 @@ class LightUI(App):
         self.exit()
 
     async def shutdown(self) -> None:
-        if self._closed:
+        if self._strips_released:
             return
-        self._closed = True
+        self._strips_released = True
         await self.stop_mode()
         with contextlib.suppress(Exception):
             await self.group.__aexit__(None, None, None)

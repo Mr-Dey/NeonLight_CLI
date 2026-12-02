@@ -184,6 +184,15 @@ stays switched off doesn't hold up the others. A strip can only be found while n
 connected to it: a connected strip stops broadcasting. That includes the phone app, another
 computer and a second lightctl.
 
+Closing the terminal, or `kill`, quits lightctl the way `q` and Ctrl-C do, so the strips are
+disconnected. On Linux, a lightctl that ends without closing its links (`kill -9`, a crash)
+leaves BlueZ holding them: the strip stays connected to the laptop, where no scan can see it.
+The next lightctl takes such a link over at once, unless another lightctl that is still running
+is using it; then it says so.
+
+A strip left out in tab 7 shows as "(left out)" in the top bar. If every connected strip is left
+out, pressing a colour or effect says so instead of doing nothing.
+
 Only one mode (music, screen sync, animation or effect tour) runs at a time; turning one on
 switches the others off. The UI keeps one Bluetooth connection to every strip, so a colour change
 takes about 0.15 s instead of a 3–5 s reconnect per command. Settings are remembered in

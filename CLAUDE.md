@@ -51,6 +51,28 @@ protocol). This file is for the next Claude session.
     - start-up search: 2.9 s instead of a 10 s scan;
     - a drop during the back-off: back in 3.7 s;
     - a drop during a scan: back in 6.5 s, where it used to take up to about 26 s.
+  - **"Not working" on Linux again (2026-12-02): links left open in BlueZ.** After a reboot, a
+    lightctl run (10:15) ended and left BlueZ holding the monitor strip's link. No lightctl was
+    running, yet `bluetoothctl devices Connected` listed the strip, so it didn't broadcast and
+    every later scan missed it. The room strip broadcast nothing either (off, or the phone).
+    Reproduced with the real UI in a pty:
+    - `q`, a crash under `asyncio.run` and a cancelled connect all close the link: our
+      `__aexit__`, or bleak's disconnect monitor when the loop's tasks are cancelled;
+    - closing the terminal (SIGHUP) and `kill` (SIGTERM) end Python at once, and BlueZ keeps the
+      link (bluez issue #89). Probably what happened.
+
+    Fixes (Linux only; Windows code paths unchanged):
+    - `STOP_SIGNALS`, `on_stop_signal`, `stoppable`: SIGHUP/SIGTERM stop the CLI like Ctrl-C and
+      the UI like `q`. Only once: the shell passes the hangup on, and a second cancel would
+      interrupt the disconnecting. After SIGHUP, fds 1 and 2 go to /dev/null.
+    - `bluez_links` (GetManagedObjects through dbus_fast) and `held_links_from`: a strip BlueZ is
+      connected to is handed to bleak as a BLEDevice with its object path. bleak sees it's
+      connected, skips Connect and takes the link over (0.01 s, measured). Skipped when
+      `other_lightctl()` (/proc) finds another lightctl running: then the warning says "in use
+      by another lightctl (process N)".
+    - UI: `ready()` says "nothing to send to - monitor is left out" when every connected strip is
+      muted. The user's ui.json has "muted": ["monitor"], so with the room strip away a colour
+      press used to do nothing, silently. The top bar shows "(left out)", not "(off)".
   - **Don't change the connection parameters.** The ThroughputOptimized preset (15 ms, peripheral
     latency 0) cut the acked round trip from ~200 ms to 25-60 ms. But the strip then only *acted*
     on commands when the connection ended: the user saw the light stand still until they
@@ -186,8 +208,10 @@ Console and launcher:
 - **lightctl.py**: the CLI, the protocol and everything shared.
   - **Frames and strips.** The `cmd_*` frame builders start at line 300. `Device`,
     `load_devices` and `resolve_targets` follow at about line 609.
-  - **`Group`** connects to the strips. On Windows it first connects straight to the strips
-    Windows knows, then does one scan for the rest.
+  - **`Group`** connects to the strips. It first connects straight to the strips that need no
+    scan, then does one scan for the rest. On Windows that means every strip Windows knows; on
+    Linux, a strip whose link BlueZ still holds (`bluez_links`), unless another running lightctl
+    has it (`other_lightctl`).
     - `write(pkt, ack)` sends to every strip not left out. `pkt` can be a function Device ->
       bytes, for per-strip colour order.
     - `write` remembers the newest frame of each replayable command (power, brightness, effect,

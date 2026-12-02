@@ -5,6 +5,7 @@ Set LIGHTUI_SCREENSHOT=/some/dir to also save SVG screenshots of the tabs.
 """
 import asyncio
 import os
+import signal
 import tempfile
 import unittest
 
@@ -22,18 +23,22 @@ class FakeClient:
         self.writes.append(bytes(data))
 
     async def disconnect(self):
-        pass
+        self.is_connected = False
 
 
 class FakeGroup(L.Group):
+    away: set = set()  # names of strips that are switched off
+
     async def connect_missing(self, scan_timeout=None, quiet=False, interrupt=None):
-        new = [d for d in self.devices if d not in self.clients]
+        new = [d for d in self.devices if d not in self.clients and d.name not in self.away]
         for d in new:
             self.clients[d] = FakeClient()
         return new
 
     async def __aexit__(self, *exc):
         await self.stop_keeping()
+        for c in self.clients.values():
+            await c.disconnect()
 
 
 DEVICES = [L.Device("monitor", "AA:BB:CC:DD:EE:01", "gbr"), L.Device("room", "AA:BB:CC:DD:EE:02", "rgb")]
@@ -46,6 +51,7 @@ class UITest(unittest.IsolatedAsyncioTestCase):
         self.saved = (U.SETTINGS_FILE, L.Group, L.music_effects, L.music, L.screen_sync, L.animate, L.tour)
         U.SETTINGS_FILE = os.path.join(self.tmp.name, "ui.json")
         L.Group = FakeGroup
+        FakeGroup.away = set()
         self.started: list[str] = []
 
         def fake(name):
@@ -149,6 +155,41 @@ class UITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s["brightness"], 90)
         self.assertEqual(s["muted"], ["room"])
         self.assertEqual(s["color"], "blue")
+
+    async def test_a_press_with_nothing_to_send_to_says_why(self):
+        # the monitor strip is left out (tab 7) and the room strip is switched off: a colour press
+        # used to change nothing, silently
+        U.save_settings({**U.load_settings(), "muted": ["monitor"]})
+        FakeGroup.away = {"room"}
+        app = U.LightUI(list(DEVICES))
+        said: list[str] = []
+        async with app.run_test(size=(110, 42)) as pilot:
+            await pilot.pause(0.3)
+            show = app.log_line
+            app.log_line = lambda msg, err=True: (said.append(msg), show(msg, err))
+            self.assertEqual([d.name for d in app.group.live], ["monitor"])
+            await pilot.click("#col-red")
+            await pilot.pause(0.2)
+            self.assertEqual(self.writes(app)["monitor"], [])
+            self.assertTrue(any("nothing to send to - monitor is left out (tab 7, Strips)" in m for m in said), said)
+            self.assertIn("monitor (left out)", str(app.query_one("#status").content))
+            await pilot.press("q")
+            await pilot.pause(0.2)
+
+    @unittest.skipUnless(L.STOP_SIGNALS, "no SIGHUP / SIGTERM on Windows")
+    async def test_kill_quits_the_ui_and_disconnects_the_strips(self):
+        app = U.LightUI(list(DEVICES))
+        async with app.run_test(size=(110, 42)) as pilot:
+            await pilot.pause(0.3)
+            clients = list(app.group.clients.values())
+            self.assertEqual(len(clients), 2)
+            os.kill(os.getpid(), signal.SIGTERM)  # as closing the terminal does (SIGHUP), the same way
+            for _ in range(50):
+                await asyncio.sleep(0.05)
+                if not app.is_running:
+                    break
+            self.assertFalse(app.is_running)
+        self.assertFalse(any(c.is_connected for c in clients))
 
 
 if __name__ == "__main__":

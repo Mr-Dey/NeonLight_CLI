@@ -37,6 +37,7 @@ import math
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -57,6 +58,42 @@ NO_LE_DEVICES = ("no Bluetooth LE device was heard at all - if the strip is on a
 def log(msg: str, err: bool = True) -> None:
     """Progress and warnings. The terminal UI (lightui.py) replaces this to show them in its own panel."""
     print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+
+
+# Closing the terminal (SIGHUP) or a plain `kill` (SIGTERM) would end lightctl on the spot, and on Linux
+# BlueZ then keeps the strips' links open: a strip stays connected to this computer, so it doesn't
+# broadcast, and neither the next lightctl, the phone app nor another computer can find it. So these
+# signals stop lightctl the way Ctrl-C and q do, which closes the links. (Windows closes them itself.)
+STOP_SIGNALS = () if IS_WINDOWS else (signal.SIGHUP, signal.SIGTERM)
+
+
+def on_stop_signal(stop) -> None:
+    """From now on, STOP_SIGNALS call `stop()` (once) in the running event loop instead of ending
+    lightctl at once. After a hangup the terminal is gone, so output goes to /dev/null from then on:
+    a failing print mustn't cut the disconnecting short."""
+    loop = asyncio.get_running_loop()
+    stopped = False
+
+    def got(sig: int) -> None:
+        nonlocal stopped
+        if sig == getattr(signal, "SIGHUP", None):
+            with contextlib.suppress(OSError):
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, 1)
+                os.dup2(null, 2)
+        if not stopped:  # the shell passes a hangup on as well: a second stop would cut the first short
+            stopped = True
+            stop()
+
+    for sig in STOP_SIGNALS:
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(sig, got, sig)
+
+
+async def stoppable(coro):
+    """Run a CLI command; STOP_SIGNALS stop it the way Ctrl-C does, so its strips are disconnected."""
+    on_stop_signal(asyncio.current_task().cancel)
+    return await coro
 
 DEFAULT_ADDR = "BE:69:32:13:B6:00"
 # Colour order for strips saved without --order. Both strips have their wiring stored on the
@@ -686,6 +723,73 @@ async def _connected(target, verbose: bool = False, keep: bool = False):
             yield g
 
 
+# ---------- links BlueZ still holds (Linux) ----------
+# BlueZ keeps a link open when the program that made it ends without closing it (killed, or crashed).
+# The strip then stays connected to this computer, so it doesn't broadcast and no scan can find it -
+# until Bluetooth is switched off and on. bleak can take such a link over instead (in 0.01 s).
+
+def held_links_from(objects: dict, devices: list[Device]) -> dict:
+    """BlueZ's objects (GetManagedObjects) -> {Device: BLEDevice} for the strips it has a link to."""
+    by_addr = {d.addr: d for d in devices}
+    held: dict = {}
+    for path, interfaces in objects.items():
+        dev = interfaces.get("org.bluez.Device1")
+        if not dev:
+            continue
+        props = {k: getattr(v, "value", v) for k, v in dev.items()}
+        d = by_addr.get(str(props.get("Address", "")).upper())
+        if d is not None and props.get("Connected") and d not in held:
+            # what bleak's own scan would hand over: with the object path, bleak just uses the link
+            held[d] = BLEDevice(d.addr, props.get("Alias") or d.name, {"path": path, "props": props})
+    return held
+
+
+async def bluez_links(devices: list[Device]) -> dict:
+    """Linux: the strips among `devices` that BlueZ has a link to right now, as {Device: BLEDevice}."""
+    try:
+        from dbus_fast import BusType, Message, MessageType
+        from dbus_fast.aio import MessageBus
+
+        async def ask():
+            bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+            try:
+                return await bus.call(Message(destination="org.bluez", path="/",
+                                              interface="org.freedesktop.DBus.ObjectManager",
+                                              member="GetManagedObjects"))
+            finally:
+                bus.disconnect()
+                with contextlib.suppress(Exception):
+                    await bus.wait_for_disconnect()
+
+        reply = await asyncio.wait_for(ask(), timeout=3)
+        if reply.message_type != MessageType.METHOD_RETURN:
+            return {}
+        return held_links_from(reply.body[0], devices)
+    except Exception:  # noqa: BLE001 - no D-Bus or no BlueZ: then it holds nothing either
+        return {}
+
+
+def other_lightctl() -> int | None:
+    """Linux: the process id of another lightctl (command or UI) that is running, if there is one."""
+    me = os.getpid()
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        if pid == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if (os.path.basename(argv[0]).startswith(b"python")
+                and any(arg.endswith((b"lightctl.py", b"lightui.py")) for arg in argv[1:3])):
+            return pid
+    return None
+
+
 class Group:
     """Connections to one or more strips. Every write goes to all of them at the same moment
     (colours re-ordered for each strip's wiring). A strip that can't be reached, or drops out,
@@ -876,10 +980,13 @@ class Group:
     async def _find_and_connect(self, devices: list[Device], scan_timeout: float | None = None,
                                 quiet: bool = False, ready=None, interrupt: asyncio.Event | None = None) -> dict:
         """Connect to `devices`; returns {device: client}, and hands each batch of new connections to
-        `ready` (async) as it comes. Windows first connects straight to every strip it has heard
-        before: it then listens for that one strip much harder than a general scan does (1-2 s
-        instead of up to half a minute through a weak adapter), while a strip Windows doesn't know
-        fails at once. The rest are found with one scan for all of them.
+        `ready` (async) as it comes. First it connects straight to the strips that need no scan:
+        - Windows: every strip it has heard before. It then listens for that one strip much harder
+          than a general scan does (1-2 s instead of up to half a minute through a weak adapter),
+          while a strip Windows doesn't know fails at once.
+        - Linux: a strip whose link BlueZ still holds from a lightctl that is no longer running (see
+          held_links_from). A link another running lightctl holds is left to it.
+        The rest are found with one scan for all of them.
 
         With `ready` (the UI and the keeper, which try again for whatever is still missing), the scan
         ends FIND_GRACE after the first strip is heard instead of waiting out the timeout for one that
@@ -887,17 +994,23 @@ class Group:
         keeper's drop event) ends the scan early, so a strip that drops meanwhile is looked for
         straight away rather than after this scan."""
         clients: dict = {}
+        held, owner = {}, None  # Linux: strips BlueZ has a link to; the other lightctl using them
         if IS_WINDOWS:
-            direct = await asyncio.gather(*(self._connect(d, BLEDevice(d.addr, d.name, None), retries=1,
-                                                          quiet=True, timeout=self.DIRECT_TIMEOUT)
-                                            for d in devices))
-            batch = {d: c for d, c in zip(devices, direct) if c is not None}
+            direct = {d: BLEDevice(d.addr, d.name, None) for d in devices}
+        else:
+            held = await bluez_links(devices)
+            owner = other_lightctl() if held else None
+            direct = held if owner is None else {}
+        if direct:
+            got = await asyncio.gather(*(self._connect(d, dev, retries=1, quiet=True, timeout=self.DIRECT_TIMEOUT)
+                                         for d, dev in direct.items()))
+            batch = {d: c for d, c in zip(direct, got) if c is not None}
             devices = [d for d in devices if d not in batch]
             if batch and ready is not None:
                 await ready(batch)
             clients.update(batch)
-            if not devices:
-                return clients
+        if not devices:
+            return clients
         want = {d.addr for d in devices}
         found: dict[str, object] = {}
         heard: set[str] = set()  # every Bluetooth LE device the scan heard, strip or not
@@ -922,7 +1035,8 @@ class Group:
         why = NOT_FOUND if heard or clients or self.clients else NO_LE_DEVICES
         for d in devices:
             if d.addr not in found and not quiet:
-                self._warn(d, f"not found ({why})")
+                self._warn(d, f"in use by another lightctl that is running (process {owner}) - quit that one first"
+                           if d in held and owner else f"not found ({why})")
         scanned = await asyncio.gather(*(self._connect(d, found[d.addr], quiet=quiet)
                                          for d in devices if d.addr in found))
         batch = {d: c for d, c in zip([d for d in devices if d.addr in found], scanned) if c is not None}
@@ -2114,9 +2228,10 @@ def main() -> None:
         if a.animate or a.music or a.screen or a.tour is not None:
             log("(Ctrl-C to stop)")
         try:
-            asyncio.run(coro)
-        except KeyboardInterrupt:
-            log(stopped_msg)
+            asyncio.run(stoppable(coro))
+        except (KeyboardInterrupt, asyncio.CancelledError):  # Ctrl-C; SIGHUP / SIGTERM (STOP_SIGNALS)
+            with contextlib.suppress(OSError):
+                log(stopped_msg)
 
     if a.list_modes is not None:
         list_modes(a.list_modes or None)
